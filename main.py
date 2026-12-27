@@ -1,3 +1,4 @@
+
 import os
 import json
 import logging
@@ -65,7 +66,7 @@ CHAT_HISTORY = defaultdict(list)
 LAST_REPLY = {}
 REPORTS = []
 
-# People currently writing a report.
+# Pending reports submitted through the bot's own chat.
 PENDING_REPORTS = {}
 
 
@@ -157,19 +158,21 @@ def dashboard_text():
     )
 
 
-def visitor_keyboard():
+async def visitor_keyboard(bot):
+    bot_info = await bot.get_me()
+
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
-                "📩 Send a Report to Bot",
-                callback_data="send_report"
+                "🚩 Report to Bot",
+                url=f"https://t.me/{bot_info.username}?start=report"
             )
         ]
     ])
 
 
 # ==========================================
-# PRIVATE NOTIFICATION
+# PRIVATE NOTIFICATIONS
 # ==========================================
 
 async def notify_captain(context, text):
@@ -186,7 +189,7 @@ async def notify_captain(context, text):
 
 
 async def send_report_to_captain(context, text):
-    # Reports are delivered even if ordinary notifications are OFF.
+    # Reports are delivered even if normal notifications are OFF.
     try:
         await context.bot.send_message(
             chat_id=CAPTAIN_ID,
@@ -205,6 +208,7 @@ async def send_report_to_captain(context, text):
 def save_chat_message(user, chat_id, text, received):
     CHAT_HISTORY[user.id].append({
         "name": user.full_name,
+        "username": user.username,
         "id": user.id,
         "chat_id": chat_id,
         "text": text,
@@ -221,10 +225,7 @@ def save_chat_message(user, chat_id, text, received):
 async def handle_business_message(update, context):
     message = update.business_message
 
-    if not message:
-        return
-
-    if message.chat.type != "private":
+    if not message or message.chat.type != "private":
         return
 
     user = message.from_user
@@ -252,63 +253,10 @@ async def handle_business_message(update, context):
         received
     )
 
-    # ======================================
-    # CHECK WHETHER THIS IS A REPORT
-    # ======================================
-
-    pending = PENDING_REPORTS.get(user.id)
-
-    if pending:
-        elapsed = (
-            current_time() - pending["started"]
-        ).total_seconds()
-
-        if elapsed <= REPORT_WAIT_SECONDS:
-            PENDING_REPORTS.pop(user.id, None)
-
-            report = (
-                "📩 NEW REPORT RECEIVED\n\n"
-                f"👤 Sender: {user.full_name}\n"
-                f"🆔 Telegram ID: {user.id}\n"
-                f"🕒 Report time: {received}\n\n"
-                f"📝 Report:\n{content}"
-            )
-
-            REPORTS.append(report)
-
-            delivered = await send_report_to_captain(
-                context,
-                report
-            )
-
-            confirmation = (
-                "✅ Your report has been sent successfully."
-                if delivered
-                else "⚠️ Your report could not be delivered. "
-                     "Please try again later."
-            )
-
-            try:
-                await context.bot.send_message(
-                    chat_id=message.chat_id,
-                    text=confirmation,
-                    business_connection_id=connection_id
-                )
-            except Exception:
-                logger.exception("Report confirmation failed.")
-
-            return
-
-        else:
-            PENDING_REPORTS.pop(user.id, None)
-
-    # ======================================
-    # NORMAL MESSAGE NOTIFICATION
-    # ======================================
-
     notification = (
         "🔔 SECRETARY ALERT\n\n"
         f"👤 Sender: {user.full_name}\n"
+        f"🔗 Username: @{user.username if user.username else 'Not available'}\n"
         f"🆔 Telegram ID: {user.id}\n"
         f"🕒 Message time: {received}\n"
         f"🌙 Captain offline since: "
@@ -325,9 +273,7 @@ async def handle_business_message(update, context):
     previous = LAST_REPLY.get(user.id)
 
     if previous:
-        elapsed = (now - previous).total_seconds()
-
-        if elapsed < COOLDOWN_SECONDS:
+        if (now - previous).total_seconds() < COOLDOWN_SECONDS:
             return
 
     LAST_REPLY[user.id] = now
@@ -343,14 +289,127 @@ async def handle_business_message(update, context):
     )
 
     try:
+        keyboard = await visitor_keyboard(context.bot)
+
         await context.bot.send_message(
             chat_id=message.chat_id,
             text=reply,
-            reply_markup=visitor_keyboard(),
+            reply_markup=keyboard,
             business_connection_id=connection_id
         )
     except Exception:
         logger.exception("Business auto-reply failed.")
+
+
+# ==========================================
+# REPORT SYSTEM — BOT PRIVATE CHAT
+# ==========================================
+
+async def start_report(update, context):
+    user = update.effective_user
+    message = update.effective_message
+
+    if not user or user.is_bot:
+        return
+
+    PENDING_REPORTS[user.id] = {
+        "started": current_time(),
+        "name": user.full_name,
+        "username": user.username,
+        "id": user.id,
+    }
+
+    await message.reply_text(
+        "📝 Please type your report below.\n\n"
+        "Your report will be sent privately to the captain.\n\n"
+        "You have 15 minutes to submit it.\n\n"
+        "Send /cancel if you want to cancel."
+    )
+
+
+async def receive_report(update, context):
+    message = update.effective_message
+    user = update.effective_user
+
+    if not message or not user:
+        return False
+
+    pending = PENDING_REPORTS.get(user.id)
+
+    if not pending:
+        return False
+
+    if message.text and message.text.strip() == "/cancel":
+        PENDING_REPORTS.pop(user.id, None)
+
+        await message.reply_text(
+            "❌ Your report has been cancelled."
+        )
+        return True
+
+    elapsed = (
+        current_time() - pending["started"]
+    ).total_seconds()
+
+    if elapsed > REPORT_WAIT_SECONDS:
+        PENDING_REPORTS.pop(user.id, None)
+
+        await message.reply_text(
+            "⌛ Your report session has expired.\n\n"
+            "Tap Report to Bot again to start a new report."
+        )
+        return True
+
+    report_text = (
+        message.text
+        or message.caption
+        or ""
+    ).strip()
+
+    if not report_text:
+        await message.reply_text(
+            "Please send your report as text."
+        )
+        return True
+
+    received = get_message_time(message)
+
+    username = (
+        "@" + user.username
+        if user.username
+        else "Not available"
+    )
+
+    report = (
+        "🚩 NEW REPORT RECEIVED\n\n"
+        f"👤 Sender: {user.full_name}\n"
+        f"🔗 Username: {username}\n"
+        f"🆔 Telegram ID: {user.id}\n"
+        f"🕒 Report time: {received}\n\n"
+        f"📝 Report:\n{report_text}"
+    )
+
+    delivered = await send_report_to_captain(
+        context,
+        report
+    )
+
+    PENDING_REPORTS.pop(user.id, None)
+
+    if delivered:
+        REPORTS.append(report)
+
+        await message.reply_text(
+            "✅ Your report has been sent successfully.\n\n"
+            "Thank you for contacting us."
+        )
+    else:
+        await message.reply_text(
+            "⚠️ Sorry, your report could not be delivered.\n"
+            "Please try again later."
+        )
+
+    return True
 
 
 # ==========================================
@@ -421,6 +480,7 @@ async def handle_group_message(update, context):
     notification = (
         "📢 CAPTAIN MENTIONED IN A GROUP\n\n"
         f"👤 Sender: {user.full_name}\n"
+        f"🔗 Username: @{user.username if user.username else 'Not available'}\n"
         f"🆔 Sender ID: {user.id}\n"
         f"👥 Group: {message.chat.title}\n"
         f"🕒 Time: {received}\n\n"
@@ -441,7 +501,6 @@ async def handle_group_message(update, context):
 
     LAST_REPLY[user.id] = now
 
-    # This response is sent by the bot account.
     await message.reply_text(
         "🌙 My master is currently offline. "
         "Please message him later.",
@@ -505,55 +564,6 @@ async def handle_buttons(update, context):
     query = update.callback_query
     user = query.from_user
     action = query.data
-
-    # ======================================
-    # VISITOR REPORT BUTTON
-    # ======================================
-
-    if action == "send_report":
-        visitor_message = query.message
-
-        connection_id = getattr(
-            visitor_message,
-            "business_connection_id",
-            None
-        )
-
-        if not connection_id:
-            await query.answer(
-                "Unable to start a report. Please try again.",
-                show_alert=True
-            )
-            return
-
-        PENDING_REPORTS[user.id] = {
-            "started": current_time(),
-            "chat_id": visitor_message.chat_id,
-            "connection_id": connection_id,
-        }
-
-        await query.answer()
-
-        try:
-            await context.bot.send_message(
-                chat_id=visitor_message.chat_id,
-                text=(
-                    "📝 Please type your report below.\n\n"
-                    "Your report will be sent privately to "
-                    "the captain.\n\n"
-                    "You have 15 minutes to submit it."
-                ),
-                business_connection_id=connection_id
-            )
-        except Exception:
-            PENDING_REPORTS.pop(user.id, None)
-            logger.exception("Report prompt failed.")
-
-        return
-
-    # ======================================
-    # CAPTAIN-ONLY BUTTONS
-    # ======================================
 
     if user.id != CAPTAIN_ID:
         await query.answer(
@@ -627,8 +637,15 @@ async def handle_buttons(update, context):
         ]
 
         for item in messages[-15:]:
+            username = (
+                "@" + item["username"]
+                if item["username"]
+                else "No username"
+            )
+
             lines.append(
-                f"[{item['time']}] {item['name']}: {item['text']}"
+                f"[{item['time']}] {item['name']} "
+                f"({username}): {item['text']}"
             )
 
         await query.message.reply_text(
@@ -651,7 +668,8 @@ async def handle_buttons(update, context):
             "🤖 CAPTAIN'S PERSONAL SECRETARY\n\n"
             "Personal Telegram Business assistant with "
             "manual availability, automatic replies, "
-            "group mention responses and temporary history."
+            "group mention responses, report submissions "
+            "and temporary history."
         )
         return
 
@@ -662,10 +680,10 @@ async def handle_buttons(update, context):
             "2. Private incoming messages receive an automatic reply.\n"
             "3. The captain receives private notifications.\n"
             "4. Group mentions receive an offline response from the bot.\n"
-            "5. Repeated replies are limited to once per 10 minutes "
-            "per sender.\n"
-            "6. Visitors can submit reports using Send a Report to Bot.\n"
-            "7. History clears when the program restarts."
+            "5. Repeated replies are limited to once per 10 minutes.\n"
+            "6. Visitors can report through the bot's private chat.\n"
+            "7. Reports include available sender details.\n"
+            "8. Temporary history clears when the program restarts."
         )
         return
 
@@ -680,6 +698,7 @@ async def handle_buttons(update, context):
 # ==========================================
 
 async def route_update(update, context):
+
     if update.business_connection:
         await handle_connection(update)
         return
@@ -688,21 +707,40 @@ async def route_update(update, context):
         await handle_buttons(update, context)
         return
 
-    if update.message:
-        if update.message.chat.type == "private":
-            if update.message.text == "/start":
-                await show_dashboard(update, context)
-
-            elif update.message.text == "/id":
-                await show_id(update, context)
-
-        elif update.message.chat.type in ("group", "supergroup"):
-            await handle_group_message(update, context)
-
-        return
-
     if update.business_message:
         await handle_business_message(update, context)
+        return
+
+    if update.message:
+        message = update.message
+
+        if message.chat.type == "private":
+
+            if message.text and message.text.startswith("/start"):
+                parts = message.text.split(maxsplit=1)
+                payload = parts[1].strip() if len(parts) > 1 else ""
+
+                if payload == "report":
+                    await start_report(update, context)
+                    return
+
+                if message.from_user.id == CAPTAIN_ID:
+                    await show_dashboard(update, context)
+                else:
+                    await message.reply_text(
+                        "Welcome! This is Captain's Personal Secretary Bot."
+                    )
+                return
+
+            if message.text == "/id":
+                await show_id(update, context)
+                return
+
+            if await receive_report(update, context):
+                return
+
+        elif message.chat.type in ("group", "supergroup"):
+            await handle_group_message(update, context)
 
 
 # ==========================================
