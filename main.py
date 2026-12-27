@@ -13,7 +13,6 @@ from telegram import (
 from telegram.ext import (
     Application,
     TypeHandler,
-    ContextTypes,
 )
 
 # ==========================================
@@ -26,6 +25,7 @@ CAPTAIN_USERNAME = os.getenv("CAPTAIN_USERNAME", "").lstrip("@")
 
 TIMEZONE = ZoneInfo("Asia/Kolkata")
 COOLDOWN_SECONDS = 600
+REPORT_WAIT_SECONDS = 900
 STATE_FILE = "secretary_state.json"
 
 logging.basicConfig(
@@ -60,10 +60,13 @@ def save_state():
         json.dump(STATE, file)
 
 
-# Temporary history: never saved to disk.
+# Temporary data: resets after restart.
 CHAT_HISTORY = defaultdict(list)
 LAST_REPLY = {}
 REPORTS = []
+
+# People currently writing a report.
+PENDING_REPORTS = {}
 
 
 # ==========================================
@@ -155,31 +158,14 @@ def dashboard_text():
 
 
 def visitor_keyboard():
-    buttons = []
-
-    if CAPTAIN_USERNAME:
-        buttons.append([
+    return InlineKeyboardMarkup([
+        [
             InlineKeyboardButton(
-                "📩 Message My Captain",
-                url=f"https://t.me/{CAPTAIN_USERNAME}"
+                "📩 Send a Report to Bot",
+                callback_data="send_report"
             )
-        ])
-    else:
-        buttons.append([
-            InlineKeyboardButton(
-                "📩 Message My Captain",
-                url=f"tg://user?id={CAPTAIN_ID}"
-            )
-        ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            "🚩 Report to My Captain",
-            callback_data="visitor_report"
-        )
+        ]
     ])
-
-    return InlineKeyboardMarkup(buttons)
 
 
 # ==========================================
@@ -197,6 +183,19 @@ async def notify_captain(context, text):
         )
     except Exception:
         logger.exception("Captain notification failed.")
+
+
+async def send_report_to_captain(context, text):
+    # Reports are delivered even if ordinary notifications are OFF.
+    try:
+        await context.bot.send_message(
+            chat_id=CAPTAIN_ID,
+            text=text
+        )
+        return True
+    except Exception:
+        logger.exception("Report delivery failed.")
+        return False
 
 
 # ==========================================
@@ -253,6 +252,60 @@ async def handle_business_message(update, context):
         received
     )
 
+    # ======================================
+    # CHECK WHETHER THIS IS A REPORT
+    # ======================================
+
+    pending = PENDING_REPORTS.get(user.id)
+
+    if pending:
+        elapsed = (
+            current_time() - pending["started"]
+        ).total_seconds()
+
+        if elapsed <= REPORT_WAIT_SECONDS:
+            PENDING_REPORTS.pop(user.id, None)
+
+            report = (
+                "📩 NEW REPORT RECEIVED\n\n"
+                f"👤 Sender: {user.full_name}\n"
+                f"🆔 Telegram ID: {user.id}\n"
+                f"🕒 Report time: {received}\n\n"
+                f"📝 Report:\n{content}"
+            )
+
+            REPORTS.append(report)
+
+            delivered = await send_report_to_captain(
+                context,
+                report
+            )
+
+            confirmation = (
+                "✅ Your report has been sent successfully."
+                if delivered
+                else "⚠️ Your report could not be delivered. "
+                     "Please try again later."
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=message.chat_id,
+                    text=confirmation,
+                    business_connection_id=connection_id
+                )
+            except Exception:
+                logger.exception("Report confirmation failed.")
+
+            return
+
+        else:
+            PENDING_REPORTS.pop(user.id, None)
+
+    # ======================================
+    # NORMAL MESSAGE NOTIFICATION
+    # ======================================
+
     notification = (
         "🔔 SECRETARY ALERT\n\n"
         f"👤 Sender: {user.full_name}\n"
@@ -308,7 +361,6 @@ def captain_was_mentioned(message):
     if not message:
         return False
 
-    # Someone replied to a message sent by captain.
     if (
         message.reply_to_message
         and message.reply_to_message.from_user
@@ -320,13 +372,10 @@ def captain_was_mentioned(message):
     entities = message.entities or message.caption_entities or []
 
     for entity in entities:
-
-        # Direct Telegram profile tag.
         if entity.type == "text_mention":
             if entity.user and entity.user.id == CAPTAIN_ID:
                 return True
 
-        # Username mention.
         elif entity.type == "mention" and CAPTAIN_USERNAME:
             mentioned = text[
                 entity.offset:entity.offset + entity.length
@@ -341,7 +390,9 @@ def captain_was_mentioned(message):
 async def handle_group_message(update, context):
     message = update.message
 
-    if not message or message.chat.type not in ("group", "supergroup"):
+    if not message or message.chat.type not in (
+        "group", "supergroup"
+    ):
         return
 
     user = message.from_user
@@ -390,8 +441,7 @@ async def handle_group_message(update, context):
 
     LAST_REPLY[user.id] = now
 
-    # This group reply is sent as the BOT,
-    # not as the captain's personal account.
+    # This response is sent by the bot account.
     await message.reply_text(
         "🌙 My master is currently offline. "
         "Please message him later.",
@@ -456,24 +506,54 @@ async def handle_buttons(update, context):
     user = query.from_user
     action = query.data
 
-    if action == "visitor_report":
+    # ======================================
+    # VISITOR REPORT BUTTON
+    # ======================================
+
+    if action == "send_report":
+        visitor_message = query.message
+
+        connection_id = getattr(
+            visitor_message,
+            "business_connection_id",
+            None
+        )
+
+        if not connection_id:
+            await query.answer(
+                "Unable to start a report. Please try again.",
+                show_alert=True
+            )
+            return
+
+        PENDING_REPORTS[user.id] = {
+            "started": current_time(),
+            "chat_id": visitor_message.chat_id,
+            "connection_id": connection_id,
+        }
+
         await query.answer()
 
-        report = (
-            "🚩 REPORT TO CAPTAIN\n\n"
-            f"Name: {user.full_name}\n"
-            f"Telegram ID: {user.id}\n"
-            f"Time: {format_time()}"
-        )
+        try:
+            await context.bot.send_message(
+                chat_id=visitor_message.chat_id,
+                text=(
+                    "📝 Please type your report below.\n\n"
+                    "Your report will be sent privately to "
+                    "the captain.\n\n"
+                    "You have 15 minutes to submit it."
+                ),
+                business_connection_id=connection_id
+            )
+        except Exception:
+            PENDING_REPORTS.pop(user.id, None)
+            logger.exception("Report prompt failed.")
 
-        REPORTS.append(report)
-        await notify_captain(context, report)
-
-        await query.answer(
-            "Your report has been sent.",
-            show_alert=True
-        )
         return
+
+    # ======================================
+    # CAPTAIN-ONLY BUTTONS
+    # ======================================
 
     if user.id != CAPTAIN_ID:
         await query.answer(
@@ -584,7 +664,8 @@ async def handle_buttons(update, context):
             "4. Group mentions receive an offline response from the bot.\n"
             "5. Repeated replies are limited to once per 10 minutes "
             "per sender.\n"
-            "6. History clears when the program restarts."
+            "6. Visitors can submit reports using Send a Report to Bot.\n"
+            "7. History clears when the program restarts."
         )
         return
 
@@ -611,6 +692,7 @@ async def route_update(update, context):
         if update.message.chat.type == "private":
             if update.message.text == "/start":
                 await show_dashboard(update, context)
+
             elif update.message.text == "/id":
                 await show_id(update, context)
 
