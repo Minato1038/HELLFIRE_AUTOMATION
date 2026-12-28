@@ -2,22 +2,31 @@
 import os
 import json
 import logging
-import random
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import Application, TypeHandler
+from telegram.constants import ChatMemberStatus
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN")
 CAPTAIN_ID = int(os.getenv("CAPTAIN_ID", "0"))
-CAPTAIN_USERNAME = os.getenv("CAPTAIN_USERNAME", "").lstrip("@")
 
 TZ = ZoneInfo("Asia/Kolkata")
 COOLDOWN = 600
 REPORT_TIMEOUT = 900
+
 STATE_FILE = "secretary_state.json"
+GROUP_FILE = "group_settings.json"
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -34,6 +43,10 @@ def stamp(value=None):
     return (value or now()).strftime("%d %b %Y, %I:%M:%S %p")
 
 
+# ==========================================
+# SECRETARY STATE
+# ==========================================
+
 def load_state():
     default = {
         "online": False,
@@ -42,12 +55,13 @@ def load_state():
         "notifications": True,
         "business_connection_id": None
     }
+
     try:
         with open(STATE_FILE, "r") as f:
-            saved = json.load(f)
-        default.update(saved)
+            default.update(json.load(f))
     except (OSError, ValueError):
         pass
+
     return default
 
 
@@ -56,41 +70,6 @@ HISTORY = defaultdict(list)
 LAST_REPLY = {}
 PENDING_REPORTS = {}
 REPORTS = []
-GAMES = {}
-
-WORDS = [
-    "Monkey D. Luffy", "Roronoa Zoro", "Nami", "Usopp",
-    "Sanji", "Tony Tony Chopper", "Nico Robin", "Franky",
-    "Brook", "Jinbe", "Portgas D. Ace", "Sabo", "Shanks",
-    "Dracule Mihawk", "Buggy", "Trafalgar Law", "Eustass Kid",
-    "Killer", "Boa Hancock", "Silvers Rayleigh", "Gol D. Roger",
-    "Edward Newgate", "Marco", "Yamato", "Kozuki Oden",
-    "Kinemon", "Kiku", "Raizo", "Inuarashi", "Nekomamushi",
-    "Carrot", "Perona", "Gecko Moria", "Doflamingo",
-    "Bartholomew Kuma", "Jewelry Bonney", "Koby", "Helmeppo",
-    "Smoker", "Tashigi", "Monkey D. Garp", "Monkey D. Dragon",
-    "Sengoku", "Akainu", "Aokiji", "Kizaru", "Fujitora",
-    "Ryokugyu", "Rob Lucci", "Kaku", "Enel", "Vivi",
-    "Crocodile", "Bon Clay", "Arlong", "Hatchan", "Kuro",
-    "Don Krieg", "Bellamy", "Foxy", "Iceburg", "Wapol",
-    "Shirahoshi", "Hody Jones", "Caesar Clown", "Vergo",
-    "Monet", "Bartolomeo", "Cavendish", "Rebecca", "Kyros",
-    "Charlotte Linlin", "Katakuri", "Smoothie", "Cracker",
-    "Pudding", "Perospero", "King", "Queen", "Jack",
-    "Black Maria", "Ulti", "Page One", "Kaido", "Vegapunk",
-    "Lilith", "Edison", "Atlas", "York", "Bepo", "Shachi",
-    "Penguin", "Benn Beckman", "Lucky Roux", "Yasopp",
-    "Dorry", "Brogy", "Loki", "Saul", "Imu",
-    "Saint Saturn", "Saint Mars", "Saint Warcury",
-    "Saint Ju Peter", "Kurozumi Orochi", "Kanjuro",
-    "Don Chinjao", "Leo", "Hajrudin", "Sai", "Viola",
-    "Senor Pink", "Sugar", "Baby 5", "Pica", "Diamante",
-    "Trebol", "X Drake", "Basil Hawkins", "Capone Bege",
-    "Urouge", "Scratchmen Apoo", "Jango", "Hina",
-    "Dr. Kureha", "Dr. Hiriluk", "Nefertari Cobra",
-    "Fisher Tiger", "Queen Otohime", "Vander Decken",
-    "Sentomaru", "S-Snake", "S-Hawk", "S-Bear", "S-Shark"
-]
 
 
 def save_state():
@@ -98,8 +77,56 @@ def save_state():
         with open(STATE_FILE, "w") as f:
             json.dump(STATE, f)
     except OSError:
-        log.exception("Could not save state")
+        log.exception("Could not save secretary state")
 
+
+# ==========================================
+# GROUP SETTINGS
+# ==========================================
+
+def load_groups():
+    try:
+        with open(GROUP_FILE, "r") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+GROUPS = load_groups()
+
+
+def save_groups():
+    try:
+        with open(GROUP_FILE, "w") as f:
+            json.dump(GROUPS, f, indent=2)
+    except OSError:
+        log.exception("Could not save group settings")
+
+
+def group_config(chat_id):
+    key = str(chat_id)
+
+    if key not in GROUPS:
+        GROUPS[key] = {
+            "welcome_enabled": True,
+            "left_enabled": True,
+            "welcome_text": (
+                "👋 Welcome {name} to {chat}!\n"
+                "Please follow the group rules."
+            ),
+            "left_text": "👋 {name} has left the group.",
+            "filters": {},
+            "auto_approve": True
+        }
+        save_groups()
+
+    return GROUPS[key]
+
+
+# ==========================================
+# GENERAL HELPERS
+# ==========================================
 
 def add_history(user, chat_id, text, when):
     HISTORY[user.id].append({
@@ -112,6 +139,87 @@ def add_history(user, chat_id, text, when):
     })
     HISTORY[user.id] = HISTORY[user.id][-100:]
 
+
+async def notify(context, text):
+    if not STATE["notifications"]:
+        return
+
+    try:
+        await context.bot.send_message(CAPTAIN_ID, text)
+    except Exception:
+        log.exception("Captain notification failed")
+
+
+async def send_report(context, text):
+    try:
+        await context.bot.send_message(CAPTAIN_ID, text)
+        return True
+    except Exception:
+        log.exception("Report delivery failed")
+        return False
+
+
+async def visitor_keyboard(context):
+    info = await context.bot.get_me()
+
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "🚩 Report to Bot",
+            url=f"https://t.me/{info.username}?start=report"
+        )
+    ]])
+
+
+async def is_group_admin(update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if not user or not chat:
+        return False
+
+    if user.id == CAPTAIN_ID:
+        return True
+
+    try:
+        member = await context.bot.get_chat_member(
+            chat.id,
+            user.id
+        )
+        return member.status in (
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER
+        )
+    except Exception:
+        log.exception("Could not check group admin")
+        return False
+
+
+async def admin_required(update, context):
+    if await is_group_admin(update, context):
+        return True
+
+    await update.effective_message.reply_text(
+        "⛔ Only group administrators can use this command."
+    )
+    return False
+
+
+def command_parts(message):
+    text = message.text or ""
+
+    if not text.startswith("/"):
+        return "", ""
+
+    parts = text.split(maxsplit=1)
+    command = parts[0].split("@")[0].lower()
+    argument = parts[1].strip() if len(parts) > 1 else ""
+
+    return command, argument
+
+
+# ==========================================
+# SECRETARY DASHBOARD
+# ==========================================
 
 def dashboard_keyboard():
     return InlineKeyboardMarkup([
@@ -143,58 +251,64 @@ def dashboard_text():
         f"Notifications: {'ON 🔔' if STATE['notifications'] else 'OFF 🔕'}\n"
         f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
         f"Online since: {STATE['online_since'] or 'Not set'}\n"
-        f"Chats stored: {len(HISTORY)}\n\nChoose an action."
+        f"Chats stored: {len(HISTORY)}\n\n"
+        "Choose an action."
     )
 
 
-async def notify(context, text):
-    if not STATE["notifications"]:
-        return
-    try:
-        await context.bot.send_message(CAPTAIN_ID, text)
-    except Exception:
-        log.exception("Captain notification failed")
-
-
-async def send_report(context, text):
-    try:
-        await context.bot.send_message(CAPTAIN_ID, text)
-        return True
-    except Exception:
-        log.exception("Report delivery failed")
-        return False
-
-
-async def visitor_keyboard(context):
-    info = await context.bot.get_me()
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "🚩 Report to Bot",
-            url=f"https://t.me/{info.username}?start=report"
+async def show_dashboard(update, context):
+    if update.effective_user.id != CAPTAIN_ID:
+        await update.effective_message.reply_text(
+            "This control panel is private to the captain."
         )
-    ]])
+        return
+
+    await update.effective_message.reply_text(
+        dashboard_text(),
+        reply_markup=dashboard_keyboard()
+    )
 
 
 # ==========================================
-# BUSINESS MESSAGES
+# BUSINESS ACCOUNT AUTOMATION
 # ==========================================
+
+async def handle_business_connection(update):
+    connection = update.business_connection
+
+    if not connection or connection.user.id != CAPTAIN_ID:
+        return
+
+    STATE["business_connection_id"] = (
+        connection.id if connection.is_enabled else None
+    )
+    save_state()
+
+    log.info(
+        "Business connection update: enabled=%s",
+        connection.is_enabled
+    )
+
 
 async def handle_business(update, context):
     message = update.business_message
+
     if not message or message.chat.type != "private":
         return
 
     user = message.from_user
+
     if not user or user.is_bot or user.id == CAPTAIN_ID:
         return
 
     connection_id = message.business_connection_id
+
     if not connection_id:
-        log.error("Business message has no connection ID")
         return
 
     received = stamp(message.date.astimezone(TZ))
     content = message.text or message.caption or "[Media or other message]"
+
     add_history(user, message.chat_id, content, received)
 
     await notify(
@@ -203,22 +317,23 @@ async def handle_business(update, context):
         f"Sender: {user.full_name}\n"
         f"Username: @{user.username or 'Unavailable'}\n"
         f"Telegram ID: {user.id}\n"
-        f"Time: {received}\n\nMessage:\n{content}"
+        f"Time: {received}\n\n"
+        f"Message:\n{content}"
     )
 
     if STATE["online"]:
         return
 
     previous = LAST_REPLY.get(user.id)
+
     if previous and (now() - previous).total_seconds() < COOLDOWN:
         return
 
     reply = (
         "👋 Hello! My captain is currently offline.\n\n"
-        "🌙 The captain may be away, but your message "
-        "has been received by the secretary.\n\n"
-        f"🌙 Offline since: {STATE['offline_since'] or 'Not set'}\n"
-        f"🕒 Message received: {received}\n\n"
+        "🌙 Your message has been received by the secretary.\n\n"
+        f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
+        f"Message received: {received}\n\n"
         "⚓ Your message is waiting for the captain's attention.\n\n"
         "You can leave a private report using the button below.\n\n"
         "Thank you for your patience! 🏴‍☠️"
@@ -226,59 +341,50 @@ async def handle_business(update, context):
 
     try:
         keyboard = await visitor_keyboard(context)
+
         await context.bot.send_message(
             chat_id=message.chat_id,
             text=reply,
             reply_markup=keyboard,
             business_connection_id=connection_id
         )
+
         LAST_REPLY[user.id] = now()
-        log.info("BUSINESS AUTO-REPLY SENT to %s", user.id)
 
     except Exception:
-        log.exception("BUSINESS AUTO-REPLY FAILED for %s", user.id)
-
-
-async def handle_business_connection(update):
-    connection = update.business_connection
-    if not connection or connection.user.id != CAPTAIN_ID:
-        return
-
-    STATE["business_connection_id"] = (
-        connection.id if connection.is_enabled else None
-    )
-    save_state()
-    log.info(
-        "Business connection update: enabled=%s",
-        connection.is_enabled
-    )
+        log.exception("Business auto-reply failed")
 
 
 # ==========================================
-# REPORTS
+# REPORT SYSTEM — AVAILABLE TO EVERYONE
 # ==========================================
 
 async def start_report(update, context):
     user = update.effective_user
-    PENDING_REPORTS[user.id] = {"started": now()}
+
+    PENDING_REPORTS[user.id] = {
+        "started": now()
+    }
 
     await update.effective_message.reply_text(
         "📝 Please type your report below.\n\n"
         "Your report will be sent privately to the captain.\n"
-        "You have 15 minutes.\n\nSend /cancel to cancel."
+        "You have 15 minutes.\n\n"
+        "Send /cancel to cancel."
     )
 
 
 async def receive_report(update, context):
     user = update.effective_user
     message = update.effective_message
+
     pending = PENDING_REPORTS.get(user.id)
 
     if not pending:
         return False
 
     text = (message.text or message.caption or "").strip()
-    command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+    command, _ = command_parts(message)
 
     if command == "/cancel":
         PENDING_REPORTS.pop(user.id, None)
@@ -287,13 +393,16 @@ async def receive_report(update, context):
 
     if (now() - pending["started"]).total_seconds() > REPORT_TIMEOUT:
         PENDING_REPORTS.pop(user.id, None)
+
         await message.reply_text(
             "⌛ Report session expired. Tap Report to Bot again."
         )
         return True
 
     if not text:
-        await message.reply_text("Please send your report as text.")
+        await message.reply_text(
+            "Please send your report as text."
+        )
         return True
 
     report = (
@@ -301,7 +410,8 @@ async def receive_report(update, context):
         f"Sender: {user.full_name}\n"
         f"Username: @{user.username or 'Unavailable'}\n"
         f"Telegram ID: {user.id}\n"
-        f"Time: {stamp()}\n\n{text}"
+        f"Time: {stamp()}\n\n"
+        f"{text}"
     )
 
     delivered = await send_report(context, report)
@@ -309,6 +419,7 @@ async def receive_report(update, context):
 
     if delivered:
         REPORTS.append(report)
+
         await message.reply_text(
             "✅ Your report has been sent to the captain."
         )
@@ -321,556 +432,538 @@ async def receive_report(update, context):
 
 
 # ==========================================
-# GROUP MENTIONS
+# GROUP MANAGEMENT INLINE MENU
 # ==========================================
 
-def captain_mentioned(message):
-    if (
-        message.reply_to_message
-        and message.reply_to_message.from_user
-        and message.reply_to_message.from_user.id == CAPTAIN_ID
-    ):
-        return True
-
-    text = message.text or message.caption or ""
-    entities = message.entities or message.caption_entities or []
-
-    for entity in entities:
-        if entity.type == "text_mention" and entity.user:
-            if entity.user.id == CAPTAIN_ID:
-                return True
-
-        if entity.type == "mention" and CAPTAIN_USERNAME:
-            mention = text[entity.offset:entity.offset + entity.length]
-            if mention.lower() == "@" + CAPTAIN_USERNAME.lower():
-                return True
-
-    return False
-
-
-async def handle_group_message(update, context):
-    message = update.message
-    if not message or message.chat.type not in ("group", "supergroup"):
-        return
-
-    user = message.from_user
-    if not user or user.is_bot or user.id == CAPTAIN_ID:
-        return
-
-    if not captain_mentioned(message):
-        return
-
-    content = message.text or message.caption or "[Media or other message]"
-    received = stamp(message.date.astimezone(TZ))
-    add_history(user, message.chat_id, content, received)
-
-    await notify(
-        context,
-        "📢 CAPTAIN MENTIONED IN GROUP\n\n"
-        f"Sender: {user.full_name}\n"
-        f"Group: {message.chat.title}\n"
-        f"Time: {received}\n\n{content}"
-    )
-
-    if not STATE["online"]:
-        await message.reply_text(
-            "🌙 My master is currently offline. Please message him later."
-        )
-
-
-# ==========================================
-# ONE PIECE SPY GAME
-# ==========================================
-
-def lobby_text(game):
-    names = [
-        f"{i}. {p['name']}"
-        for i, p in enumerate(game["players"].values(), 1)
-    ]
-
-    return (
-        "🏴‍☠️ ONE PIECE SPY GAME\n\n"
-        f"Players: {len(game['players'])}/9\n\n"
-        + ("\n".join(names) if names else "No players yet.")
-        + "\n\nAt least 3 players are required."
-    )
-
-
-def lobby_keyboard():
+def group_menu_keyboard(chat_id):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Join Game", callback_data="spy:join")],
         [
-            InlineKeyboardButton(
-                "▶️ Start Game",
-                callback_data="spy:start"
-            ),
-            InlineKeyboardButton(
-                "❌ Cancel",
-                callback_data="spy:cancel"
-            )
+            InlineKeyboardButton("👋 Welcome", callback_data=f"gm:welcome:{chat_id}"),
+            InlineKeyboardButton("🚪 Left Message", callback_data=f"gm:left:{chat_id}")
+        ],
+        [
+            InlineKeyboardButton("🧹 Filters", callback_data=f"gm:filters:{chat_id}"),
+            InlineKeyboardButton("📋 Commands", callback_data=f"gm:commands:{chat_id}")
+        ],
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"gm:menu:{chat_id}")
         ]
     ])
 
 
-async def create_lobby(update, context):
-    message = update.message
-    host = message.from_user
-    chat_id = message.chat_id
+def group_menu_text(chat_id):
+    cfg = group_config(chat_id)
 
-    if chat_id in GAMES:
-        await message.reply_text("⚠️ A game is already active here.")
+    return (
+        "🛡️ GROUP MANAGEMENT PANEL\n\n"
+        f"Welcome messages: {'ON' if cfg['welcome_enabled'] else 'OFF'}\n"
+        f"Left messages: {'ON' if cfg['left_enabled'] else 'OFF'}\n"
+        f"Word filters: {len(cfg['filters'])}\n"
+        "Automatic join approval: ON\n\n"
+        "Choose a section below."
+    )
+
+
+async def show_group_menu(update, context):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+
+    await message.reply_text(
+        group_menu_text(chat_id),
+        reply_markup=group_menu_keyboard(chat_id)
+    )
+
+
+# ==========================================
+# GROUP MODERATION COMMANDS
+# ==========================================
+
+async def kick_member(update, context):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    if not message.reply_to_message:
+        await message.reply_text(
+            "Reply to the member's message with /kick."
+        )
+        return
+
+    target = message.reply_to_message.from_user
+
+    if not target or target.is_bot:
+        await message.reply_text("Cannot kick this user.")
         return
 
     try:
-        await context.bot.send_message(
-            host.id,
-            "You created a Spy Game. Your role will arrive when it starts."
+        await context.bot.ban_chat_member(
+            update.effective_chat.id,
+            target.id
         )
-    except Exception:
+        await context.bot.unban_chat_member(
+            update.effective_chat.id,
+            target.id,
+            only_if_banned=True
+        )
+
         await message.reply_text(
-            "Open the bot privately and press Start before creating a game."
+            f"👢 {target.full_name} has been removed."
+        )
+
+    except Exception:
+        log.exception("Kick failed")
+        await message.reply_text(
+            "⚠️ Could not remove the member. Check the bot's admin permissions."
+        )
+
+
+async def ban_member(update, context):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    if not message.reply_to_message:
+        await message.reply_text(
+            "Reply to the member's message with /ban."
         )
         return
 
-    game = {
-        "host": host.id,
-        "chat": chat_id,
-        "players": {host.id: {"name": host.full_name}},
-        "phase": "lobby",
-        "votes": {},
-        "word": None,
-        "spy": None,
-        "message_id": None
-    }
+    target = message.reply_to_message.from_user
 
-    sent = await message.reply_text(
-        lobby_text(game),
-        reply_markup=lobby_keyboard()
+    if not target or target.is_bot:
+        await message.reply_text("Cannot ban this user.")
+        return
+
+    try:
+        await context.bot.ban_chat_member(
+            update.effective_chat.id,
+            target.id
+        )
+
+        await message.reply_text(
+            f"🚫 {target.full_name} has been banned."
+        )
+
+    except Exception:
+        log.exception("Ban failed")
+        await message.reply_text(
+            "⚠️ Ban failed. Check the bot's admin permissions."
+        )
+
+
+async def unban_member(update, context, argument):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    if not argument.isdigit():
+        await message.reply_text(
+            "Usage: /unban USER_ID"
+        )
+        return
+
+    try:
+        await context.bot.unban_chat_member(
+            update.effective_chat.id,
+            int(argument),
+            only_if_banned=True
+        )
+
+        await message.reply_text("✅ User unbanned.")
+
+    except Exception:
+        log.exception("Unban failed")
+        await message.reply_text(
+            "⚠️ Could not unban this user."
+        )
+
+
+async def pin_message(update, context):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    if not message.reply_to_message:
+        await message.reply_text(
+            "Reply to a message with /pin."
+        )
+        return
+
+    try:
+        await context.bot.pin_chat_message(
+            chat_id=message.chat_id,
+            message_id=message.reply_to_message.message_id
+        )
+
+        await message.reply_text("📌 Message pinned.")
+
+    except Exception:
+        log.exception("Pin failed")
+        await message.reply_text(
+            "⚠️ Could not pin. Check the bot's pin permission."
+        )
+
+
+async def unpin_message(update, context):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    try:
+        if message.reply_to_message:
+            await context.bot.unpin_chat_message(
+                chat_id=message.chat_id,
+                message_id=message.reply_to_message.message_id
+            )
+        else:
+            await context.bot.unpin_chat_message(
+                chat_id=message.chat_id
+            )
+
+        await message.reply_text("📌 Message unpinned.")
+
+    except Exception:
+        log.exception("Unpin failed")
+        await message.reply_text(
+            "⚠️ Could not unpin the message."
+        )
+
+
+# ==========================================
+# WORD AND PHRASE FILTERS
+# ==========================================
+
+async def add_filter(update, context, argument):
+    message = update.effective_message
+
+    if not await admin_required(update, context):
+        return
+
+    if "|" not in argument:
+        await message.reply_text(
+            "Usage:\n"
+            "/filter word or phrase | warning message\n\n"
+            "Example:\n"
+            "/filter badword | Please follow the group rules."
+        )
+        return
+
+    word, response = argument.split("|", 1)
+    word = word.strip().lower()
+    response = response.strip()
+
+    if not word or not response:
+        await message.reply_text("Both the phrase and response are required.")
+        return
+
+    if len(word) > 100 or len(response) > 500:
+        await message.reply_text("The filter or response is too long.")
+        return
+
+    cfg = group_config(update.effective_chat.id)
+    cfg["filters"][word] = response
+    save_groups()
+
+    await message.reply_text(
+        f"✅ Filter added for: {word}"
     )
 
-    game["message_id"] = sent.message_id
-    GAMES[chat_id] = game
 
-    log.info("SPY GAME CREATED: chat=%s host=%s", chat_id, host.id)
+async def remove_filter(update, context, argument):
+    message = update.effective_message
 
+    if not await admin_required(update, context):
+        return
 
-async def edit_game(context, game, text, keyboard=None):
-    await context.bot.edit_message_text(
-        chat_id=game["chat"],
-        message_id=game["message_id"],
-        text=text,
-        reply_markup=keyboard
+    word = argument.strip().lower()
+
+    if not word:
+        await message.reply_text(
+            "Usage: /stop word or phrase"
+        )
+        return
+
+    cfg = group_config(update.effective_chat.id)
+
+    if word not in cfg["filters"]:
+        await message.reply_text("Filter not found.")
+        return
+
+    del cfg["filters"][word]
+    save_groups()
+
+    await message.reply_text(
+        f"✅ Filter removed: {word}"
     )
 
 
-def vote_counts(game):
-    counts = {pid: 0 for pid in game["players"]}
+async def list_filters(update, context):
+    message = update.effective_message
 
-    for target in game["votes"].values():
-        if target in counts:
-            counts[target] += 1
+    if not await admin_required(update, context):
+        return
 
-    return counts
+    cfg = group_config(update.effective_chat.id)
 
-
-def voting_text(game):
-    counts = vote_counts(game)
+    if not cfg["filters"]:
+        await message.reply_text("No active filters.")
+        return
 
     lines = [
-        f"👤 {p['name']}: {counts[pid]} vote(s)"
-        for pid, p in game["players"].items()
+        f"• {word} → {response}"
+        for word, response in cfg["filters"].items()
     ]
 
-    return (
-        "🗳️ ONE PIECE SPY GAME — VOTING\n\n"
-        f"Votes: {len(game['votes'])}/{len(game['players'])}\n\n"
-        + "\n".join(lines)
-        + "\n\nSelect a player below. You cannot vote for yourself."
+    await message.reply_text(
+        "🧹 ACTIVE FILTERS\n\n" + "\n".join(lines)
     )
 
 
-def voting_keyboard(game):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🗳️ " + player["name"],
-                callback_data=f"spy:vote:{pid}"
-            )
-        ]
-        for pid, player in game["players"].items()
-    ])
+async def check_filters(update, context):
+    message = update.effective_message
 
-
-async def begin_game(context, game):
-    players = game["players"]
-
-    if len(players) < 3:
+    if not message or not message.text:
         return
 
-    ids = list(players)
-    spy = random.choice(ids)
-    word = random.choice(WORDS)
+    if message.from_user and message.from_user.is_bot:
+        return
 
-    # Verify that every player has opened the bot.
-    for pid in ids:
-        try:
-            await context.bot.send_chat_action(pid, "typing")
-        except Exception:
-            await edit_game(
-                context,
-                game,
-                "⚠️ GAME CANCELLED\n\n"
-                "Every player must open the bot privately and press Start."
-            )
-            GAMES.pop(game["chat"], None)
+    cfg = group_config(message.chat_id)
+    content = message.text.lower()
+
+    for word, response in cfg["filters"].items():
+        if word in content:
+            try:
+                await message.delete()
+                await context.bot.send_message(
+                    message.chat_id,
+                    response
+                )
+            except Exception:
+                log.exception("Filter action failed")
+
             return
 
-    game["spy"] = spy
-    game["word"] = word
+
+# ==========================================
+# WELCOME AND LEFT MESSAGES
+# ==========================================
+
+async def welcome_new_members(update, context):
+    message = update.message
+
+    if not message or not message.new_chat_members:
+        return
+
+    cfg = group_config(message.chat_id)
+
+    if not cfg["welcome_enabled"]:
+        return
+
+    for member in message.new_chat_members:
+        if member.is_bot:
+            continue
+
+        text = cfg["welcome_text"].format(
+            name=member.full_name,
+            chat=message.chat.title or "the group"
+        )
+
+        try:
+            await message.reply_text(text)
+        except Exception:
+            log.exception("Welcome message failed")
+
+
+async def left_member(update, context):
+    message = update.message
+
+    if not message or not message.left_chat_member:
+        return
+
+    member = message.left_chat_member
+
+    if member.is_bot:
+        return
+
+    cfg = group_config(message.chat_id)
+
+    if not cfg["left_enabled"]:
+        return
+
+    text = cfg["left_text"].format(
+        name=member.full_name,
+        chat=message.chat.title or "the group"
+    )
 
     try:
-        for pid, player in players.items():
-            if pid == spy:
-                role_text = (
-                    "🕵️ YOU ARE THE SPY!\n\n"
-                    "You do not know the secret character. "
-                    "Listen to the clues and try to identify the character."
-                )
-            else:
-                role_text = (
-                    "🏴‍☠️ ONE PIECE SPY GAME\n\n"
-                    f"🔐 SECRET CHARACTER: {word}\n\n"
-                    "You are NOT the Spy. Give clues without saying the name."
-                )
-
-            await context.bot.send_message(pid, role_text)
-
+        await message.reply_text(text)
     except Exception:
-        log.exception("Could not send all player roles")
-        await edit_game(
-            context,
-            game,
-            "⚠️ Game cancelled: a role message failed."
-        )
-        GAMES.pop(game["chat"], None)
-        return
-
-    game["phase"] = "discussion"
-
-    await edit_game(
-        context,
-        game,
-        "🎭 DISCUSSION PHASE\n\n"
-        "Everyone has received their role.\n"
-        "Discuss and give clues without revealing the character.\n\n"
-        "When ready, the host sends /vote to begin voting."
-    )
-
-    log.info(
-        "DISCUSSION STARTED: chat=%s players=%s",
-        game["chat"],
-        len(players)
-    )
+        log.exception("Left message failed")
 
 
 # ==========================================
-# FIXED VOTING START FUNCTION
+# AUTOMATIC JOIN APPROVAL
 # ==========================================
 
-async def start_vote(update, context):
-    chat_id = update.effective_chat.id
-    message = update.effective_message
-    user = update.effective_user
+async def approve_join_request(update, context):
+    request = update.chat_join_request
 
-    game = GAMES.get(chat_id)
-
-    log.info(
-        "VOTE REQUEST: chat=%s user=%s game_exists=%s phase=%s",
-        chat_id,
-        user.id,
-        bool(game),
-        game.get("phase") if game else "no game"
-    )
-
-    if not game:
-        await message.reply_text(
-            "⚠️ No active Spy Game found in this group.\n\n"
-            "Start a new game using /spygame."
-        )
+    if not request:
         return
 
-    if user.id != game["host"]:
-        await message.reply_text(
-            "⚠️ Only the game host can start voting."
-        )
+    cfg = group_config(request.chat.id)
+
+    if not cfg.get("auto_approve", True):
         return
-
-    phase = game.get("phase", "unknown")
-
-    if phase == "lobby":
-        await message.reply_text(
-            "⚠️ The game has not started yet!\n"
-            "Press ▶️ Start Game and wait for the discussion phase."
-        )
-        return
-
-    if phase == "voting":
-        await message.reply_text(
-            "🗳️ Voting is already active!"
-        )
-        return
-
-    if phase != "discussion":
-        await message.reply_text(
-            f"⚠️ Unexpected game phase: {phase}\n"
-            "Please cancel and create a new game."
-        )
-        return
-
-    game["phase"] = "voting"
-    game["votes"] = {}
 
     try:
-        await edit_game(
-            context,
-            game,
-            voting_text(game),
-            voting_keyboard(game)
+        await context.bot.approve_chat_join_request(
+            chat_id=request.chat.id,
+            user_id=request.from_user.id
         )
+
         log.info(
-            "VOTING STARTED: chat=%s host=%s players=%s",
-            chat_id,
-            user.id,
-            len(game["players"])
+            "JOIN REQUEST APPROVED: chat=%s user=%s",
+            request.chat.id,
+            request.from_user.id
         )
+
     except Exception:
-        game["phase"] = "discussion"
-        log.exception("Could not update voting message")
-        await message.reply_text(
-            "⚠️ I couldn't update the game message. "
-            "Please check the bot's group permissions and try again."
+        log.exception(
+            "Could not approve join request for %s",
+            request.from_user.id
         )
 
 
-async def finish_game(context, game):
-    counts = vote_counts(game)
-    highest = max(counts.values())
-    leaders = [
-        pid for pid, count in counts.items()
-        if count == highest
-    ]
+# ==========================================
+# GROUP INLINE CALLBACKS
+# ==========================================
 
-    result = "🏁 SPY GAME FINISHED\n\n"
-
-    if len(leaders) == 1:
-        result += (
-            f"Most votes: {game['players'][leaders[0]]['name']}\n\n"
-        )
-    else:
-        result += "🤝 Voting ended in a tie!\n\n"
-
-    result += (
-        f"🕵️ Actual Spy: {game['players'][game['spy']]['name']}\n"
-        f"🔐 Secret character: {game['word']}\n\n"
-    )
-
-    if len(leaders) == 1 and leaders[0] == game["spy"]:
-        result += "🎉 The players found the Spy!"
-    else:
-        result += "The players did not identify the Spy."
-
-    await edit_game(context, game, result)
-    GAMES.pop(game["chat"], None)
-
-
-async def spy_callback(update, context):
+async def handle_group_callback(update, context):
     query = update.callback_query
-    user = query.from_user
+    data = query.data
 
-    game = (
-        GAMES.get(query.message.chat_id)
-        if query.message else None
-    )
+    try:
+        _, action, raw_chat_id = data.split(":", 2)
+        chat_id = int(raw_chat_id)
+    except (ValueError, AttributeError):
+        await query.answer("Invalid menu.")
+        return
 
-    if not game:
+    if query.message.chat.id != chat_id:
+        await query.answer("This menu belongs to another chat.")
+        return
+
+    try:
+        member = await context.bot.get_chat_member(
+            chat_id,
+            query.from_user.id
+        )
+
+        allowed = (
+            query.from_user.id == CAPTAIN_ID
+            or member.status in (
+                ChatMemberStatus.ADMINISTRATOR,
+                ChatMemberStatus.OWNER
+            )
+        )
+
+    except Exception:
+        allowed = False
+
+    if not allowed:
         await query.answer(
-            "Game unavailable. It may have ended or restarted.",
+            "Only group administrators can use this menu.",
             show_alert=True
         )
         return
 
-    data = query.data
+    cfg = group_config(chat_id)
 
-    if data == "spy:join":
-        if game["phase"] != "lobby":
-            await query.answer(
-                "Game already started.",
-                show_alert=True
-            )
-            return
+    if action == "welcome":
+        cfg["welcome_enabled"] = not cfg["welcome_enabled"]
+        save_groups()
 
-        if user.id in game["players"]:
-            await query.answer(
-                "You already joined.",
-                show_alert=True
-            )
-            return
-
-        if len(game["players"]) >= 9:
-            await query.answer(
-                "Game is full.",
-                show_alert=True
-            )
-            return
-
-        try:
-            await context.bot.send_message(
-                user.id,
-                "You joined the One Piece Spy Game. Wait for the host to start."
-            )
-        except Exception:
-            await query.answer(
-                "Open the bot privately and press Start first.",
-                show_alert=True
-            )
-            return
-
-        game["players"][user.id] = {"name": user.full_name}
-        await query.answer("Joined!")
-
-        await edit_game(
-            context,
-            game,
-            lobby_text(game),
-            lobby_keyboard()
-        )
-        return
-
-    if data == "spy:start":
-        if user.id != game["host"]:
-            await query.answer(
-                "Only the host can start.",
-                show_alert=True
-            )
-            return
-
-        if game["phase"] != "lobby":
-            await query.answer("Game already started.")
-            return
-
-        if len(game["players"]) < 3:
-            await query.answer(
-                "At least 3 players are needed.",
-                show_alert=True
-            )
-            return
-
-        await query.answer("Starting game...")
-        await begin_game(context, game)
-        return
-
-    if data == "spy:cancel":
-        if user.id != game["host"]:
-            await query.answer(
-                "Only the host can cancel.",
-                show_alert=True
-            )
-            return
-
-        GAMES.pop(game["chat"], None)
-        await query.answer("Cancelled.")
-
-        await edit_game(
-            context,
-            game,
-            "❌ Spy Game cancelled."
-        )
-        return
-
-    if data.startswith("spy:vote:"):
-        log.info(
-            "VOTE BUTTON: chat=%s user=%s phase=%s data=%s",
-            game["chat"],
-            user.id,
-            game.get("phase"),
-            data
+        await query.answer(
+            "Welcome messages " +
+            ("enabled." if cfg["welcome_enabled"] else "disabled.")
         )
 
-        if game["phase"] != "voting":
-            await query.answer(
-                "Voting is not active.",
-                show_alert=True
+    elif action == "left":
+        cfg["left_enabled"] = not cfg["left_enabled"]
+        save_groups()
+
+        await query.answer(
+            "Left messages " +
+            ("enabled." if cfg["left_enabled"] else "disabled.")
+        )
+
+    elif action == "filters":
+        await query.answer()
+
+        if cfg["filters"]:
+            details = "\n".join(
+                f"• {word}" for word in cfg["filters"]
             )
-            return
-
-        if user.id not in game["players"]:
-            await query.answer(
-                "Only players can vote.",
-                show_alert=True
-            )
-            return
-
-        if user.id in game["votes"]:
-            await query.answer(
-                "You already voted.",
-                show_alert=True
-            )
-            return
-
-        try:
-            target = int(data.split(":")[2])
-        except (ValueError, IndexError):
-            await query.answer(
-                "Invalid vote.",
-                show_alert=True
-            )
-            return
-
-        if target not in game["players"] or target == user.id:
-            await query.answer(
-                "You cannot vote for yourself.",
-                show_alert=True
-            )
-            return
-
-        game["votes"][user.id] = target
-        await query.answer("Vote recorded!")
-
-        if len(game["votes"]) == len(game["players"]):
-            await finish_game(context, game)
         else:
-            await edit_game(
-                context,
-                game,
-                voting_text(game),
-                voting_keyboard(game)
-            )
+            details = "No filters added."
 
-
-# ==========================================
-# DASHBOARD AND CALLBACKS
-# ==========================================
-
-async def show_dashboard(update, context):
-    if update.effective_user.id != CAPTAIN_ID:
-        await update.effective_message.reply_text(
-            "Private captain control panel."
+        await query.message.reply_text(
+            "🧹 FILTER MANAGEMENT\n\n"
+            f"{details}\n\n"
+            "Add: /filter phrase | warning\n"
+            "Remove: /stop phrase\n"
+            "View: /filters"
         )
         return
 
-    await update.effective_message.reply_text(
-        dashboard_text(),
-        reply_markup=dashboard_keyboard()
+    elif action == "commands":
+        await query.answer()
+
+        await query.message.reply_text(
+            "🛡️ GROUP COMMANDS\n\n"
+            "/manage - Open management panel\n"
+            "/kick - Reply to a member's message\n"
+            "/ban - Reply to a member's message\n"
+            "/unban USER_ID - Unban a user\n"
+            "/pin - Reply to a message\n"
+            "/unpin - Unpin a message\n"
+            "/filter phrase | warning - Add filter\n"
+            "/stop phrase - Remove filter\n"
+            "/filters - List filters\n"
+            "/welcome ON/OFF - Toggle welcome\n"
+            "/left ON/OFF - Toggle left message\n"
+            "/id - Show your Telegram ID"
+        )
+        return
+
+    await query.message.edit_text(
+        group_menu_text(chat_id),
+        reply_markup=group_menu_keyboard(chat_id)
     )
 
+
+# ==========================================
+# SECRETARY CALLBACKS
+# ==========================================
 
 async def handle_callback(update, context):
     query = update.callback_query
     user = query.from_user
     action = query.data
 
-    if action.startswith("spy:"):
-        await spy_callback(update, context)
+    if action.startswith("gm:"):
+        await handle_group_callback(update, context)
         return
 
     if user.id != CAPTAIN_ID:
@@ -957,19 +1050,19 @@ async def handle_callback(update, context):
     elif action == "about":
         await query.message.reply_text(
             "Captain's Personal Secretary\n\n"
-            "Business auto-replies, notifications, reports, "
-            "group mentions and One Piece Spy Game."
+            "Private Business automation, notifications, "
+            "reports and group management."
         )
         return
 
     elif action == "how":
         await query.message.reply_text(
-            "1. Set your status to Offline.\n"
+            "1. Set your account status to Offline.\n"
             "2. Business chats receive an automatic reply.\n"
             "3. Notifications are sent privately to the captain.\n"
-            "4. Visitors can report using the inline button.\n"
-            "5. Use /spygame in a group to create a game.\n"
-            "6. The host uses /vote after discussion."
+            "4. Anyone can submit a private report.\n"
+            "5. Group admins can use the group management commands.\n"
+            "6. Join requests are approved automatically."
         )
         return
 
@@ -978,6 +1071,10 @@ async def handle_callback(update, context):
         reply_markup=dashboard_keyboard()
     )
 
+
+# ==========================================
+# ID COMMAND
+# ==========================================
 
 async def show_id(update, context):
     await update.effective_message.reply_text(
@@ -990,47 +1087,62 @@ async def show_id(update, context):
 # ==========================================
 
 async def route_update(update, context):
+
+    # Business connection updates
     if update.business_connection:
         await handle_business_connection(update)
         return
 
+    # Join requests are approved automatically
+    if update.chat_join_request:
+        await approve_join_request(update, context)
+        return
+
+    # Inline buttons
     if update.callback_query:
         await handle_callback(update, context)
         return
 
+    # Private Business account messages
     if update.business_message:
         await handle_business(update, context)
         return
 
     message = update.message
+
     if not message:
         return
 
     user = message.from_user
-    if not user or user.is_bot:
+
+    if user and user.is_bot:
         return
 
+    # ======================================
+    # PRIVATE CHAT
+    # ======================================
+
     if message.chat.type == "private":
+
         text = message.text or ""
+        command, argument = command_parts(message)
 
-        if text.startswith("/start"):
-            parts = text.split(maxsplit=1)
-            payload = parts[1].strip() if len(parts) > 1 else ""
+        if command == "/start":
 
-            if payload == "report":
+            if argument == "report":
                 await start_report(update, context)
-            elif user.id == CAPTAIN_ID:
+
+            elif user and user.id == CAPTAIN_ID:
                 await show_dashboard(update, context)
+
             else:
                 await message.reply_text(
-                    "Welcome! This is Captain's Personal Secretary Bot."
+                    "Welcome! This is Captain's Personal Secretary Bot.\n\n"
+                    "You can send a private report using the button below.",
+                    reply_markup=await visitor_keyboard(context)
                 )
-            return
 
-        command = (
-            text.split(maxsplit=1)[0].split("@")[0].lower()
-            if text else ""
-        )
+            return
 
         if command == "/id":
             await show_id(update, context)
@@ -1039,38 +1151,148 @@ async def route_update(update, context):
         if await receive_report(update, context):
             return
 
-        if user.id != CAPTAIN_ID:
+        # Account automation controls are captain-only.
+        if user and user.id != CAPTAIN_ID:
+
             if STATE["online"]:
                 await message.reply_text(
                     "The captain is currently online."
                 )
+
             else:
                 await message.reply_text(
                     "Hello! My captain is currently offline.\n\n"
                     "You can leave a report below.",
                     reply_markup=await visitor_keyboard(context)
                 )
+
+            return
+
+        if user and user.id == CAPTAIN_ID:
+            if command == "/dashboard":
+                await show_dashboard(update, context)
+                return
+
         return
 
+    # ======================================
+    # GROUPS
+    # ======================================
+
     if message.chat.type in ("group", "supergroup"):
-        text = message.text or ""
-        command = (
-            text.split(maxsplit=1)[0].split("@")[0].lower()
-            if text else ""
-        )
 
-        if command == "/spygame":
-            await create_lobby(update, context)
+        command, argument = command_parts(message)
+
+        # Group menu
+        if command == "/manage":
+            await show_group_menu(update, context)
             return
 
-        if command == "/vote":
-            await start_vote(update, context)
+        # Moderation
+        if command == "/kick":
+            await kick_member(update, context)
             return
 
-        await handle_group_message(update, context)
+        if command == "/ban":
+            await ban_member(update, context)
+            return
 
+        if command == "/unban":
+            await unban_member(update, context, argument)
+            return
+
+        if command == "/pin":
+            await pin_message(update, context)
+            return
+
+        if command == "/unpin":
+            await unpin_message(update, context)
+            return
+
+        # Filters
+        if command == "/filter":
+            await add_filter(update, context, argument)
+            return
+
+        if command == "/stop":
+            await remove_filter(update, context, argument)
+            return
+
+        if command == "/filters":
+            await list_filters(update, context)
+            return
+
+        # Welcome toggle
+        if command == "/welcome":
+            if not await admin_required(update, context):
+                return
+
+            cfg = group_config(message.chat_id)
+
+            if argument.upper() not in ("ON", "OFF"):
+                await message.reply_text(
+                    "Usage: /welcome ON or /welcome OFF"
+                )
+                return
+
+            cfg["welcome_enabled"] = argument.upper() == "ON"
+            save_groups()
+
+            await message.reply_text(
+                "👋 Welcome messages " +
+                ("enabled." if cfg["welcome_enabled"] else "disabled.")
+            )
+            return
+
+        # Left message toggle
+        if command == "/left":
+            if not await admin_required(update, context):
+                return
+
+            cfg = group_config(message.chat_id)
+
+            if argument.upper() not in ("ON", "OFF"):
+                await message.reply_text(
+                    "Usage: /left ON or /left OFF"
+                )
+                return
+
+            cfg["left_enabled"] = argument.upper() == "ON"
+            save_groups()
+
+            await message.reply_text(
+                "🚪 Left messages " +
+                ("enabled." if cfg["left_enabled"] else "disabled.")
+            )
+            return
+
+        if command == "/id":
+            await show_id(update, context)
+            return
+
+        # New member and leaving member messages
+        if message.new_chat_members:
+            await welcome_new_members(update, context)
+            return
+
+        if message.left_chat_member:
+            await left_member(update, context)
+            return
+
+        # Automatic word filter checking
+        if message.text:
+            await check_filters(update, context)
+
+        # No group mention replies or group mention notifications.
+        return
+
+
+# ==========================================
+# START BOT
+# ==========================================
 
 def main():
+
     if not TOKEN:
         raise ValueError("BOT_TOKEN secret is missing.")
 
@@ -1078,9 +1300,12 @@ def main():
         raise ValueError("CAPTAIN_ID secret is missing.")
 
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(TypeHandler(Update, route_update))
 
-    log.info("Captain's Personal Secretary started.")
+    app.add_handler(
+        TypeHandler(Update, route_update)
+    )
+
+    log.info("Captain's Secretary and Group Manager started.")
 
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
