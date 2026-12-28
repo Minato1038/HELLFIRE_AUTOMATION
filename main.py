@@ -7,515 +7,295 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, TypeHandler
-
-
-# ==========================================
-# CAPTAIN'S PERSONAL SECRETARY
-# ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN")
 CAPTAIN_ID = int(os.getenv("CAPTAIN_ID", "0"))
 CAPTAIN_USERNAME = os.getenv("CAPTAIN_USERNAME", "").lstrip("@")
 
-TIMEZONE = ZoneInfo("Asia/Kolkata")
-COOLDOWN_SECONDS = 600
-REPORT_WAIT_SECONDS = 900
+TZ = ZoneInfo("Asia/Kolkata")
+COOLDOWN = 600
+REPORT_TIMEOUT = 900
 STATE_FILE = "secretary_state.json"
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
+def now():
+    return datetime.now(TZ)
 
-# ==========================================
-# SETTINGS
-# ==========================================
+def stamp(value=None):
+    return (value or now()).strftime("%d %b %Y, %I:%M:%S %p")
 
 def load_state():
+    default = {
+        "online": False,
+        "offline_since": None,
+        "online_since": None,
+        "notifications": True,
+        "business_connection_id": None
+    }
     try:
-        with open(STATE_FILE, "r") as file:
-            return json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return {
-            "online": False,
-            "offline_since": None,
-            "online_since": None,
-            "notifications": True,
-            "business_connection_id": None,
-        }
-
+        with open(STATE_FILE, "r") as f:
+            saved = json.load(f)
+        default.update(saved)
+    except (OSError, ValueError):
+        pass
+    return default
 
 STATE = load_state()
-
-
-def save_state():
-    with open(STATE_FILE, "w") as file:
-        json.dump(STATE, file)
-
-
-CHAT_HISTORY = defaultdict(list)
+HISTORY = defaultdict(list)
 LAST_REPLY = {}
-REPORTS = []
 PENDING_REPORTS = {}
+REPORTS = []
+GAMES = {}
 
-
-# ==========================================
-# ONE PIECE SPY GAME WORD BANK
-# ==========================================
-
-SPY_WORDS = [
-    "Monkey D. Luffy", "Roronoa Zoro", "Nami",
-    "Usopp", "Sanji", "Tony Tony Chopper",
-    "Nico Robin", "Franky", "Brook", "Jinbe",
-    "Portgas D. Ace", "Sabo", "Shanks",
-    "Dracule Mihawk", "Buggy", "Trafalgar Law",
-    "Eustass Kid", "Killer", "Boa Hancock",
-    "Silvers Rayleigh", "Gol D. Roger",
-    "Edward Newgate", "Marco", "Jozu",
-    "Vista", "Yamato", "Kozuki Oden",
-    "Kozuki Momonosuke", "Kinemon", "Kiku",
-    "Raizo", "Denjiro", "Ashura Doji",
-    "Inuarashi", "Nekomamushi", "Pedro",
-    "Carrot", "Perona", "Gecko Moria",
-    "Donquixote Doflamingo", "Corazon",
-    "Bartholomew Kuma", "Jewelry Bonney",
-    "Basil Hawkins", "X Drake", "Scratchmen Apoo",
-    "Capone Bege", "Urouge", "Koby",
-    "Helmeppo", "Smoker", "Tashigi",
-    "Monkey D. Garp", "Monkey D. Dragon",
-    "Sengoku", "Akainu", "Aokiji",
-    "Kizaru", "Fujitora", "Ryokugyu",
-    "Rob Lucci", "Kaku", "Stussy",
-    "Spandam", "Kalifa", "Blueno",
-    "Jabra", "Kumadori", "Fukuro",
-    "Enel", "Wyper", "Gan Fall",
-    "Vivi", "Nefertari Cobra", "Pell",
-    "Chaka", "Crocodile", "Mr. 1",
-    "Miss Doublefinger", "Bon Clay", "Daz Bones",
-    "Mr. 3", "Miss Goldenweek", "Mr. 5",
-    "Miss Valentine", "Hina", "Jango",
-    "Fullbody", "Arlong", "Hatchan",
-    "Kuro", "Don Krieg", "Gin",
-    "Bellamy", "Sarquiss", "Foxy",
-    "Iceburg", "Paulie", "Tom",
-    "Kokoro", "Chimney", "Wapol",
-    "Dalton", "Dr. Hiriluk", "Dr. Kureha",
-    "Robson", "Calgara", "Noland",
-    "Mont Blanc Cricket", "Shirahoshi",
-    "Fukaboshi", "Neptune", "Fisher Tiger",
-    "Queen Otohime", "Hody Jones", "Vander Decken",
-    "Caesar Clown", "Vergo", "Monet",
-    "Trebol", "Diamante", "Pica",
-    "Sugar", "Baby 5", "Senor Pink",
-    "Bartolomeo", "Cavendish", "Sai",
-    "Leo", "Hajrudin", "Ideo",
-    "Orlumbus", "Don Chinjao", "Rebecca",
-    "Kyros", "Viola", "Riku Doldo",
-    "Charlotte Linlin", "Charlotte Katakuri",
-    "Charlotte Smoothie", "Charlotte Cracker",
-    "Charlotte Pudding", "Charlotte Perospero",
-    "Charlotte Brulee", "Charlotte Oven",
-    "Charlotte Daifuku", "Charlotte Flampe",
-    "King", "Queen", "Jack", "Who's-Who",
-    "Black Maria", "Ulti", "Page One",
-    "Sasaki", "Kaido", "Big Mom",
-    "King Neptune", "Kanjuro", "Kurozumi Orochi",
-    "Kurozumi Higurashi", "Kurozumi Semimaru",
-    "Imu", "Figarland Garling", "Saint Saturn",
-    "Saint Mars", "Saint Warcury", "Saint Ju Peter",
-    "Saint Shepherd Sommers", "Saint Killingham",
-    "Vegapunk", "Shaka", "Lilith", "Edison",
-    "Pythagoras", "Atlas", "York",
-    "Bonney", "Sentomaru", "S-Hawk",
-    "S-Snake", "S-Bear", "S-Shark",
-    "Kalgara", "Bepo", "Shachi",
-    "Penguin", "Jean Bart", "Benn Beckman",
-    "Lucky Roux", "Yasopp", "Hongo",
-    "Building Snake", "Limejuice", "Bonk Punch",
-    "Monster", "Dorry", "Brogy",
-    "Gerd", "Road", "Goldberg", "Stansen",
-    "Jarul", "Loki", "Saul", "Harald",
-    "Ginny", "Clapp",
+WORDS = [
+    "Monkey D. Luffy", "Roronoa Zoro", "Nami", "Usopp",
+    "Sanji", "Tony Tony Chopper", "Nico Robin", "Franky",
+    "Brook", "Jinbe", "Portgas D. Ace", "Sabo", "Shanks",
+    "Dracule Mihawk", "Buggy", "Trafalgar Law", "Eustass Kid",
+    "Killer", "Boa Hancock", "Silvers Rayleigh", "Gol D. Roger",
+    "Edward Newgate", "Marco", "Yamato", "Kozuki Oden",
+    "Kinemon", "Kiku", "Raizo", "Inuarashi", "Nekomamushi",
+    "Carrot", "Perona", "Gecko Moria", "Doflamingo",
+    "Bartholomew Kuma", "Jewelry Bonney", "Koby", "Helmeppo",
+    "Smoker", "Tashigi", "Monkey D. Garp", "Monkey D. Dragon",
+    "Sengoku", "Akainu", "Aokiji", "Kizaru", "Fujitora",
+    "Ryokugyu", "Rob Lucci", "Kaku", "Enel", "Vivi",
+    "Crocodile", "Bon Clay", "Arlong", "Hatchan", "Kuro",
+    "Don Krieg", "Bellamy", "Foxy", "Iceburg", "Wapol",
+    "Shirahoshi", "Hody Jones", "Caesar Clown", "Vergo",
+    "Monet", "Bartolomeo", "Cavendish", "Rebecca", "Kyros",
+    "Charlotte Linlin", "Katakuri", "Smoothie", "Cracker",
+    "Pudding", "Perospero", "King", "Queen", "Jack",
+    "Black Maria", "Ulti", "Page One", "Kaido", "Vegapunk",
+    "Lilith", "Edison", "Atlas", "York", "Bepo", "Shachi",
+    "Penguin", "Benn Beckman", "Lucky Roux", "Yasopp",
+    "Dorry", "Brogy", "Loki", "Saul", "Imu",
+    "Saint Saturn", "Saint Mars", "Saint Warcury",
+    "Saint Ju Peter", "Kurozumi Orochi", "Kanjuro",
+    "Don Chinjao", "Leo", "Hajrudin", "Sai", "Viola",
+    "Senor Pink", "Sugar", "Baby 5", "Pica", "Diamante",
+    "Trebol", "X Drake", "Basil Hawkins", "Capone Bege",
+    "Urouge", "Scratchmen Apoo", "Jango", "Hina",
+    "Dr. Kureha", "Dr. Hiriluk", "Nefertari Cobra",
+    "Fisher Tiger", "Queen Otohime", "Vander Decken",
+    "Sentomaru", "S-Snake", "S-Hawk", "S-Bear", "S-Shark"
 ]
 
-
-# ==========================================
-# SPY GAME DATA
-# ==========================================
-
-SPY_GAMES = {}
-
-
-# ==========================================
-# TIME
-# ==========================================
-
-def current_time():
-    return datetime.now(TIMEZONE)
-
-
-def format_time(value=None):
-    value = value or current_time()
-    return value.strftime("%d %b %Y, %I:%M:%S %p")
-
-
-def get_message_time(message):
-    return message.date.astimezone(TIMEZONE).strftime(
-        "%d %b %Y, %I:%M:%S %p"
-    )
-
-
-# ==========================================
-# SECRETARY DASHBOARD
-# ==========================================
-
-def dashboard_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🌙 I'm offline",
-                callback_data="offline"
-            ),
-            InlineKeyboardButton(
-                "🟢 I'm online",
-                callback_data="online"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔔 Notifications: " +
-                ("ON" if STATE["notifications"] else "OFF"),
-                callback_data="notifications"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📨 Chat History",
-                callback_data="history"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📋 Dashboard",
-                callback_data="dashboard"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "ℹ️ About This Bot",
-                callback_data="about"
-            ),
-            InlineKeyboardButton(
-                "⚙️ How It Works",
-                callback_data="how"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🚩 Report Master",
-                callback_data="reports"
-            )
-        ]
-    ])
-
-
-def dashboard_text():
-    status = "🟢 ONLINE" if STATE["online"] else "🌙 OFFLINE"
-
-    return (
-        "⚙️ SECRETARY DASHBOARD\n\n"
-        f"Status: {status}\n"
-        f"Notifications: "
-        f"{'ON 🔔' if STATE['notifications'] else 'OFF 🔕'}\n"
-        f"Waiting chats: {len(CHAT_HISTORY)}\n"
-        f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
-        f"Online since: {STATE['online_since'] or 'Not set'}\n\n"
-        "Choose an action below."
-    )
-
-
-async def visitor_keyboard(bot):
-    bot_info = await bot.get_me()
-
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🚩 Report to Bot",
-                url=f"https://t.me/{bot_info.username}?start=report"
-            )
-        ]
-    ])
-
-
-# ==========================================
-# NOTIFICATIONS
-# ==========================================
-
-async def notify_captain(context, text):
-    if not STATE["notifications"]:
-        return
-
+def save_state():
     try:
-        await context.bot.send_message(
-            chat_id=CAPTAIN_ID,
-            text=text
-        )
-    except Exception:
-        logger.exception("Captain notification failed.")
+        with open(STATE_FILE, "w") as f:
+            json.dump(STATE, f)
+    except OSError:
+        log.exception("Could not save state")
 
-
-async def send_report_to_captain(context, text):
-    try:
-        await context.bot.send_message(
-            chat_id=CAPTAIN_ID,
-            text=text
-        )
-        return True
-    except Exception:
-        logger.exception("Report delivery failed.")
-        return False
-
-
-# ==========================================
-# MESSAGE STORAGE
-# ==========================================
-
-def save_chat_message(user, chat_id, text, received):
-    CHAT_HISTORY[user.id].append({
+def add_history(user, chat_id, text, when):
+    HISTORY[user.id].append({
         "name": user.full_name,
         "username": user.username,
         "id": user.id,
         "chat_id": chat_id,
         "text": text,
-        "time": received
+        "time": when
     })
+    HISTORY[user.id] = HISTORY[user.id][-100:]
 
-    CHAT_HISTORY[user.id] = CHAT_HISTORY[user.id][-100:]
+def dashboard_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🌙 Offline", callback_data="offline"),
+            InlineKeyboardButton("🟢 Online", callback_data="online")
+        ],
+        [
+            InlineKeyboardButton(
+                "🔔 Notifications: " + ("ON" if STATE["notifications"] else "OFF"),
+                callback_data="notifications"
+            )
+        ],
+        [InlineKeyboardButton("📨 Chat History", callback_data="history")],
+        [InlineKeyboardButton("📋 Dashboard", callback_data="dashboard")],
+        [
+            InlineKeyboardButton("ℹ️ About", callback_data="about"),
+            InlineKeyboardButton("⚙️ How it works", callback_data="how")
+        ],
+        [InlineKeyboardButton("🚩 Reports", callback_data="reports")]
+    ])
 
+def dashboard_text():
+    return (
+        "⚙️ CAPTAIN'S SECRETARY DASHBOARD\n\n"
+        f"Status: {'🟢 ONLINE' if STATE['online'] else '🌙 OFFLINE'}\n"
+        f"Notifications: {'ON 🔔' if STATE['notifications'] else 'OFF 🔕'}\n"
+        f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
+        f"Online since: {STATE['online_since'] or 'Not set'}\n"
+        f"Chats stored: {len(HISTORY)}\n\nChoose an action."
+    )
+
+async def notify(context, text):
+    if not STATE["notifications"]:
+        return
+    try:
+        await context.bot.send_message(CAPTAIN_ID, text)
+    except Exception:
+        log.exception("Captain notification failed")
+
+async def send_report(context, text):
+    try:
+        await context.bot.send_message(CAPTAIN_ID, text)
+        return True
+    except Exception:
+        log.exception("Report delivery failed")
+        return False
+
+async def visitor_keyboard(context):
+    info = await context.bot.get_me()
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "🚩 Report to Bot",
+            url=f"https://t.me/{info.username}?start=report"
+        )
+    ]])
 
 # ==========================================
-# TELEGRAM BUSINESS MESSAGES
+# BUSINESS MESSAGES
 # ==========================================
 
-async def handle_business_message(update, context):
+async def handle_business(update, context):
     message = update.business_message
-
     if not message or message.chat.type != "private":
         return
 
     user = message.from_user
-
     if not user or user.is_bot or user.id == CAPTAIN_ID:
         return
 
     connection_id = message.business_connection_id
-
     if not connection_id:
-        logger.error("Business message has no connection ID.")
+        log.error("Business message has no connection ID")
         return
 
-    received = get_message_time(message)
+    received = stamp(message.date.astimezone(TZ))
+    content = message.text or message.caption or "[Media or other message]"
+    add_history(user, message.chat_id, content, received)
 
-    content = (
-        message.text
-        or message.caption
-        or "[Media or other message]"
-    )
-
-    save_chat_message(
-        user,
-        message.chat_id,
-        content,
-        received
-    )
-
-    notification = (
+    await notify(
+        context,
         "🔔 SECRETARY ALERT\n\n"
-        f"👤 Sender: {user.full_name}\n"
-        f"🔗 Username: @{user.username if user.username else 'Not available'}\n"
-        f"🆔 Telegram ID: {user.id}\n"
-        f"🕒 Message time: {received}\n"
-        f"🌙 Captain offline since: "
-        f"{STATE['offline_since'] or 'Not set'}\n\n"
-        f"💬 Message:\n{content}"
+        f"Sender: {user.full_name}\n"
+        f"Username: @{user.username or 'Unavailable'}\n"
+        f"Telegram ID: {user.id}\n"
+        f"Time: {received}\n\nMessage:\n{content}"
     )
-
-    await notify_captain(context, notification)
 
     if STATE["online"]:
         return
 
     previous = LAST_REPLY.get(user.id)
-    now = current_time()
-
-    if previous and (
-        now - previous
-    ).total_seconds() < COOLDOWN_SECONDS:
+    if previous and (now() - previous).total_seconds() < COOLDOWN:
         return
 
     reply = (
-        "Hello! My captain is currently offline. "
-        "You can wait or message him later.\n\n"
-        f"🌙 Captain went offline: "
-        f"{STATE['offline_since'] or 'Not set'}\n"
-        f"🕒 Your message received: {received}\n"
-        f"🆔 Your Telegram ID: {user.id}\n\n"
-        "Please choose an option below."
+        "Hello! My captain is currently offline.\n\n"
+        f"🌙 Offline since: {STATE['offline_since'] or 'Not set'}\n"
+        f"🕒 Message received: {received}\n\n"
+        "You can leave a report using the button below."
     )
 
     try:
-        keyboard = await visitor_keyboard(context.bot)
+        keyboard = await visitor_keyboard(context)
 
-        # Reply through the original Business connection.
-        await message.reply_text(
-            reply,
+        # Important: send through the original Business connection.
+        await context.bot.send_message(
+            chat_id=message.chat_id,
+            text=reply,
             reply_markup=keyboard,
             business_connection_id=connection_id
         )
 
-        # Apply cooldown only after successful delivery.
-        LAST_REPLY[user.id] = now
-
-        logger.info(
-            "Business auto-reply sent successfully to %s",
-            user.id
-        )
+        LAST_REPLY[user.id] = now()
+        log.info("BUSINESS AUTO-REPLY SENT to %s", user.id)
 
     except Exception:
-        logger.exception(
-            "Business auto-reply failed for user %s",
-            user.id
-        )
+        log.exception("BUSINESS AUTO-REPLY FAILED for %s", user.id)
 
+async def handle_business_connection(update):
+    connection = update.business_connection
+    if not connection or connection.user.id != CAPTAIN_ID:
+        return
+    STATE["business_connection_id"] = (
+        connection.id if connection.is_enabled else None
+    )
+    save_state()
+    log.info("Business connection update: enabled=%s", connection.is_enabled)
 
 # ==========================================
-# REPORT SYSTEM
+# REPORTS
 # ==========================================
 
 async def start_report(update, context):
     user = update.effective_user
-    message = update.effective_message
-
-    if not user or user.is_bot:
-        return
-
     PENDING_REPORTS[user.id] = {
-        "started": current_time(),
-        "name": user.full_name,
-        "username": user.username,
-        "id": user.id,
+        "started": now()
     }
-
-    await message.reply_text(
+    await update.effective_message.reply_text(
         "📝 Please type your report below.\n\n"
-        "Your report will be sent privately to the captain.\n\n"
-        "You have 15 minutes to submit it.\n\n"
-        "Send /cancel if you want to cancel."
+        "Your report will be sent privately to the captain.\n"
+        "You have 15 minutes.\n\nSend /cancel to cancel."
     )
 
-
 async def receive_report(update, context):
-    message = update.effective_message
     user = update.effective_user
-
-    if not message or not user:
-        return False
-
+    message = update.effective_message
     pending = PENDING_REPORTS.get(user.id)
 
     if not pending:
         return False
 
-    if (
-        message.text
-        and message.text.strip().split()[0].split("@")[0] == "/cancel"
-    ):
+    text = (message.text or message.caption or "").strip()
+
+    if text.split(maxsplit=1)[0].split("@")[0] == "/cancel" if text else False:
         PENDING_REPORTS.pop(user.id, None)
-        await message.reply_text(
-            "❌ Your report has been cancelled."
-        )
+        await message.reply_text("❌ Report cancelled.")
         return True
 
-    elapsed = (
-        current_time() - pending["started"]
-    ).total_seconds()
-
-    if elapsed > REPORT_WAIT_SECONDS:
+    if (now() - pending["started"]).total_seconds() > REPORT_TIMEOUT:
         PENDING_REPORTS.pop(user.id, None)
-
-        await message.reply_text(
-            "⌛ Your report session has expired.\n\n"
-            "Tap Report to Bot again to start a new report."
-        )
+        await message.reply_text("⌛ Report session expired. Tap Report to Bot again.")
         return True
 
-    report_text = (
-        message.text
-        or message.caption
-        or ""
-    ).strip()
-
-    if not report_text:
-        await message.reply_text(
-            "Please send your report as text."
-        )
+    if not text:
+        await message.reply_text("Please send your report as text.")
         return True
-
-    received = get_message_time(message)
-
-    username = (
-        "@" + user.username
-        if user.username
-        else "Not available"
-    )
 
     report = (
-        "🚩 NEW REPORT RECEIVED\n\n"
-        f"👤 Sender: {user.full_name}\n"
-        f"🔗 Username: {username}\n"
-        f"🆔 Telegram ID: {user.id}\n"
-        f"🕒 Report time: {received}\n\n"
-        f"📝 Report:\n{report_text}"
+        "🚩 NEW REPORT\n\n"
+        f"Sender: {user.full_name}\n"
+        f"Username: @{user.username or 'Unavailable'}\n"
+        f"Telegram ID: {user.id}\n"
+        f"Time: {stamp()}\n\n{text}"
     )
 
-    delivered = await send_report_to_captain(
-        context,
-        report
-    )
-
+    delivered = await send_report(context, report)
     PENDING_REPORTS.pop(user.id, None)
 
     if delivered:
         REPORTS.append(report)
-        await message.reply_text(
-            "✅ Your report has been sent successfully.\n\n"
-            "Thank you for contacting us."
-        )
+        await message.reply_text("✅ Your report has been sent to the captain.")
     else:
-        await message.reply_text(
-            "⚠️ Sorry, your report could not be delivered.\n"
-            "Please try again later."
-        )
-
+        await message.reply_text("⚠️ Report delivery failed. Please try again later.")
     return True
 
-
 # ==========================================
-# GROUP MENTION DETECTION
+# GROUP MENTIONS
 # ==========================================
 
-def captain_was_mentioned(message):
-    if not message:
-        return False
-
+def captain_mentioned(message):
     if (
         message.reply_to_message
         and message.reply_to_message.from_user
@@ -527,535 +307,267 @@ def captain_was_mentioned(message):
     entities = message.entities or message.caption_entities or []
 
     for entity in entities:
-        if entity.type == "text_mention":
-            if entity.user and entity.user.id == CAPTAIN_ID:
+        if entity.type == "text_mention" and entity.user:
+            if entity.user.id == CAPTAIN_ID:
                 return True
-
-        elif entity.type == "mention" and CAPTAIN_USERNAME:
-            mentioned = text[
-                entity.offset:entity.offset + entity.length
-            ].lower()
-
-            if mentioned == "@" + CAPTAIN_USERNAME.lower():
+        if entity.type == "mention" and CAPTAIN_USERNAME:
+            mention = text[entity.offset:entity.offset + entity.length]
+            if mention.lower() == "@" + CAPTAIN_USERNAME.lower():
                 return True
-
     return False
-
 
 async def handle_group_message(update, context):
     message = update.message
-
-    if not message or message.chat.type not in (
-        "group",
-        "supergroup"
-    ):
+    if not message or message.chat.type not in ("group", "supergroup"):
         return
 
     user = message.from_user
-
     if not user or user.is_bot or user.id == CAPTAIN_ID:
         return
 
-    if not captain_was_mentioned(message):
+    if not captain_mentioned(message):
         return
 
-    received = get_message_time(message)
+    content = message.text or message.caption or "[Media or other message]"
+    received = stamp(message.date.astimezone(TZ))
+    add_history(user, message.chat_id, content, received)
 
-    content = (
-        message.text
-        or message.caption
-        or "[Media or other message]"
+    await notify(
+        context,
+        "📢 CAPTAIN MENTIONED IN GROUP\n\n"
+        f"Sender: {user.full_name}\n"
+        f"Group: {message.chat.title}\n"
+        f"Time: {received}\n\n{content}"
     )
 
-    save_chat_message(
-        user,
-        message.chat_id,
-        content,
-        received
-    )
-
-    notification = (
-        "📢 CAPTAIN MENTIONED IN A GROUP\n\n"
-        f"👤 Sender: {user.full_name}\n"
-        f"🔗 Username: @{user.username if user.username else 'Not available'}\n"
-        f"🆔 Sender ID: {user.id}\n"
-        f"👥 Group: {message.chat.title}\n"
-        f"🕒 Time: {received}\n\n"
-        f"💬 Message:\n{content}"
-    )
-
-    await notify_captain(context, notification)
-
-    if STATE["online"]:
-        return
-
-    now = current_time()
-    previous = LAST_REPLY.get(user.id)
-
-    if previous and (
-        now - previous
-    ).total_seconds() < COOLDOWN_SECONDS:
-        return
-
-    LAST_REPLY[user.id] = now
-
-    await message.reply_text(
-        "🌙 My master is currently offline. Please message him later.",
-        do_quote=True
-    )
-
-
-# ==========================================
-# BUSINESS CONNECTION
-# ==========================================
-
-async def handle_connection(update):
-    connection = update.business_connection
-
-    if not connection or connection.user.id != CAPTAIN_ID:
-        return
-
-    if connection.is_enabled:
-        STATE["business_connection_id"] = connection.id
-        logger.info("Business connection enabled.")
-    else:
-        STATE["business_connection_id"] = None
-        logger.info("Business connection disabled.")
-
-    save_state()
-
-
-# ==========================================
-# DASHBOARD
-# ==========================================
-
-async def show_dashboard(update, context):
-    user = update.effective_user
-
-    if not user or user.id != CAPTAIN_ID:
-        await update.effective_message.reply_text(
-            "This is Captain's private control panel."
+    if not STATE["online"]:
+        await message.reply_text(
+            "🌙 My master is currently offline. Please message him later."
         )
-        return
-
-    await update.effective_message.reply_text(
-        dashboard_text(),
-        reply_markup=dashboard_keyboard()
-    )
-
-
-async def show_id(update, context):
-    await update.effective_message.reply_text(
-        f"Your Telegram ID: {update.effective_user.id}"
-    )
-
 
 # ==========================================
-# SPY GAME LOBBY
+# SPY GAME
 # ==========================================
 
-def spy_lobby_text(game):
-    player_lines = [
-        f"{index}. {player['name']}"
-        for index, player in enumerate(
-            game["players"].values(),
-            start=1
-        )
+def lobby_text(game):
+    names = [
+        f"{i}. {p['name']}"
+        for i, p in enumerate(game["players"].values(), 1)
     ]
-
-    player_list = (
-        "\n".join(player_lines)
-        if player_lines
-        else "No players yet."
-    )
-
     return (
         "🏴‍☠️ ONE PIECE SPY GAME\n\n"
-        f"👥 Players: {len(game['players'])}/9\n\n"
-        f"{player_list}\n\n"
-        "Join using the button below.\n"
-        "At least 3 players are required."
+        f"Players: {len(game['players'])}/9\n\n"
+        + ("\n".join(names) if names else "No players yet.")
+        + "\n\nAt least 3 players are required."
     )
 
-
-def spy_lobby_keyboard():
+def lobby_keyboard():
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Join Game", callback_data="spy:join")],
         [
-            InlineKeyboardButton(
-                "➕ Join Game",
-                callback_data="spy:join"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "▶️ Start Game",
-                callback_data="spy:start"
-            ),
-            InlineKeyboardButton(
-                "❌ Cancel",
-                callback_data="spy:cancel"
-            )
+            InlineKeyboardButton("▶️ Start Game", callback_data="spy:start"),
+            InlineKeyboardButton("❌ Cancel", callback_data="spy:cancel")
         ]
     ])
 
-
-async def start_spy_lobby(update, context):
+async def create_lobby(update, context):
     message = update.message
     host = message.from_user
     chat_id = message.chat_id
 
-    if chat_id in SPY_GAMES:
+    if chat_id in GAMES:
+        await message.reply_text("⚠️ A game is already active here.")
+        return
+
+    try:
+        await context.bot.send_message(
+            host.id,
+            "You created a Spy Game. Your role will arrive when it starts."
+        )
+    except Exception:
         await message.reply_text(
-            "⚠️ A Spy Game is already active in this group."
+            "Open the bot privately and press Start before creating a game."
         )
         return
 
     game = {
-        "host_id": host.id,
-        "chat_id": chat_id,
-        "players": {},
-        "votes": {},
+        "host": host.id,
+        "chat": chat_id,
+        "players": {host.id: {"name": host.full_name}},
         "phase": "lobby",
+        "votes": {},
         "word": None,
-        "spy_id": None,
-        "message_id": None,
-    }
-
-    # Host must be able to receive private messages.
-    try:
-        await context.bot.send_message(
-            chat_id=host.id,
-            text=(
-                "You created a Spy Game. "
-                "Your private role will arrive when the game starts."
-            )
-        )
-    except Exception:
-        await message.reply_text(
-            "⚠️ First open the bot privately and press Start. "
-            "Then create the game again."
-        )
-        return
-
-    game["players"][host.id] = {
-        "name": host.full_name
+        "spy": None,
+        "message_id": None
     }
 
     sent = await message.reply_text(
-        spy_lobby_text(game),
-        reply_markup=spy_lobby_keyboard()
+        lobby_text(game),
+        reply_markup=lobby_keyboard()
     )
-
     game["message_id"] = sent.message_id
-    SPY_GAMES[chat_id] = game
+    GAMES[chat_id] = game
 
-    logger.info(
-        "Spy Game lobby created in group %s",
-        chat_id
-    )
-
-
-async def update_spy_lobby(context, game):
+async def edit_game(context, game, text, keyboard=None):
     await context.bot.edit_message_text(
-        chat_id=game["chat_id"],
+        chat_id=game["chat"],
         message_id=game["message_id"],
-        text=spy_lobby_text(game),
-        reply_markup=spy_lobby_keyboard()
+        text=text,
+        reply_markup=keyboard
     )
 
-
-# ==========================================
-# SPY GAME VOTING
-# ==========================================
-
-def voting_keyboard(players):
-    buttons = []
-
-    for player_id, player in players.items():
-        buttons.append([
-            InlineKeyboardButton(
-                f"🗳️ {player['name']}",
-                callback_data=f"spy:vote:{player_id}"
-            )
-        ])
-
-    return InlineKeyboardMarkup(buttons)
-
+def vote_counts(game):
+    counts = {pid: 0 for pid in game["players"]}
+    for target in game["votes"].values():
+        counts[target] += 1
+    return counts
 
 def voting_text(game):
-    lines = []
-
-    for player_id, player in game["players"].items():
-        count = sum(
-            1
-            for target in game["votes"].values()
-            if target == player_id
-        )
-
-        lines.append(
-            f"👤 {player['name']}: {count} vote(s)"
-        )
-
+    counts = vote_counts(game)
+    lines = [
+        f"👤 {p['name']}: {counts[pid]} vote(s)"
+        for pid, p in game["players"].items()
+    ]
     return (
         "🗳️ ONE PIECE SPY GAME — VOTING\n\n"
-        f"Votes received: {len(game['votes'])}/"
-        f"{len(game['players'])}\n\n"
+        f"Votes: {len(game['votes'])}/{len(game['players'])}\n\n"
         + "\n".join(lines)
     )
 
+def voting_keyboard(game):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🗳️ " + player["name"],
+            callback_data=f"spy:vote:{pid}"
+        )]
+        for pid, player in game["players"].items()
+    ])
 
-# ==========================================
-# START GAME AND SEND PRIVATE ROLES
-# ==========================================
-
-async def begin_spy_game(context, game):
+async def begin_game(context, game):
     players = game["players"]
-
     if len(players) < 3:
-        return False
+        return
 
-    player_ids = list(players.keys())
-    spy_id = random.choice(player_ids)
-    word = random.choice(SPY_WORDS)
+    ids = list(players)
+    spy = random.choice(ids)
+    word = random.choice(WORDS)
 
-    # Check that every player can receive private messages.
-    for player_id in player_ids:
+    # Check every player can receive a private message first.
+    for pid in ids:
         try:
-            await context.bot.send_chat_action(
-                chat_id=player_id,
-                action="typing"
-            )
+            await context.bot.send_chat_action(pid, "typing")
         except Exception:
-            await context.bot.edit_message_text(
-                chat_id=game["chat_id"],
-                message_id=game["message_id"],
-                text=(
-                    "⚠️ GAME CANCELLED\n\n"
-                    "One or more players cannot receive private "
-                    "messages.\n"
-                    "Everyone must open the bot and press Start."
-                )
+            await edit_game(
+                context, game,
+                "⚠️ GAME CANCELLED\n\nEvery player must open the bot and press Start."
             )
+            GAMES.pop(game["chat"], None)
+            return
 
-            SPY_GAMES.pop(game["chat_id"], None)
-            return False
-
-    game["spy_id"] = spy_id
+    game["spy"] = spy
     game["word"] = word
 
-    for player_id, player in players.items():
-        try:
-            if player_id == spy_id:
-                role_text = (
+    try:
+        for pid, player in players.items():
+            if pid == spy:
+                text = (
                     "🕵️ YOU ARE THE SPY!\n\n"
-                    "You do not know the secret character.\n\n"
-                    "Listen to the clues and try to discover "
-                    "which One Piece character everyone is discussing."
+                    "You do not know the secret character. "
+                    "Listen to the clues and try to identify the character."
                 )
             else:
-                role_text = (
+                text = (
                     "🏴‍☠️ ONE PIECE SPY GAME\n\n"
-                    "🔐 YOUR SECRET CHARACTER:\n\n"
-                    f"⭐ {word}\n\n"
-                    "You are NOT the Spy.\n"
-                    "Give clues without saying the character's name."
+                    f"🔐 SECRET CHARACTER: {word}\n\n"
+                    "You are NOT the Spy. Give clues without saying the name."
                 )
-
-            await context.bot.send_message(
-                chat_id=player_id,
-                text=role_text
-            )
-
-        except Exception:
-            logger.exception(
-                "Role DM failed for %s",
-                player_id
-            )
-
-            await context.bot.edit_message_text(
-                chat_id=game["chat_id"],
-                message_id=game["message_id"],
-                text=(
-                    "⚠️ Game cancelled because a private "
-                    "role message failed."
-                )
-            )
-
-            SPY_GAMES.pop(game["chat_id"], None)
-            return False
+            await context.bot.send_message(pid, text)
+    except Exception:
+        log.exception("Could not send all player roles")
+        await edit_game(context, game, "⚠️ Game cancelled: a role message failed.")
+        GAMES.pop(game["chat"], None)
+        return
 
     game["phase"] = "discussion"
-    game["votes"] = {}
-
-    await context.bot.edit_message_text(
-        chat_id=game["chat_id"],
-        message_id=game["message_id"],
-        text=(
-            "🎭 ONE PIECE SPY GAME — DISCUSSION\n\n"
-            "✅ Everyone has received their secret role.\n\n"
-            "💬 Discuss and give clues about your character.\n"
-            "🕵️ Find out who the Spy is!\n\n"
-            "⏳ When discussion is finished, the host sends:\n\n"
-            "/vote\n\n"
-            "Voting will then begin."
-        )
+    await edit_game(
+        context, game,
+        "🎭 DISCUSSION PHASE\n\n"
+        "Everyone has received their role.\n"
+        "Discuss and give clues without revealing the character.\n\n"
+        "When ready, the host sends /vote to begin voting."
     )
 
-    return True
-
-
-# ==========================================
-# /VOTE COMMAND
-# ==========================================
-
-async def start_voting(update, context):
+async def start_vote(update, context):
+    game = GAMES.get(update.effective_chat.id)
     message = update.effective_message
     user = update.effective_user
-    chat_id = update.effective_chat.id
-
-    game = SPY_GAMES.get(chat_id)
 
     if not game:
-        await message.reply_text(
-            "❌ No active Spy Game."
-        )
+        await message.reply_text("No active Spy Game.")
         return
-
-    if user.id != game["host_id"]:
-        await message.reply_text(
-            "Only the game host can start voting."
-        )
+    if user.id != game["host"]:
+        await message.reply_text("Only the host can start voting.")
         return
-
     if game["phase"] != "discussion":
-        await message.reply_text(
-            "Voting cannot be started right now."
-        )
+        await message.reply_text("Voting cannot start right now.")
         return
 
     game["phase"] = "voting"
     game["votes"] = {}
-
-    await context.bot.edit_message_text(
-        chat_id=chat_id,
-        message_id=game["message_id"],
-        text=voting_text(game),
-        reply_markup=voting_keyboard(game["players"])
+    await edit_game(
+        context, game,
+        voting_text(game),
+        voting_keyboard(game)
     )
 
+async def finish_game(context, game):
+    counts = vote_counts(game)
+    highest = max(counts.values())
+    leaders = [pid for pid, count in counts.items() if count == highest]
 
-# ==========================================
-# FINISH GAME
-# ==========================================
-
-async def finish_spy_game(context, game):
-    votes = game["votes"]
-    players = game["players"]
-    spy_id = game["spy_id"]
-
-    counts = {}
-
-    for target_id in votes.values():
-        counts[target_id] = counts.get(target_id, 0) + 1
-
-    highest = max(counts.values()) if counts else 0
-
-    winners = [
-        player_id
-        for player_id, count in counts.items()
-        if count == highest
-    ]
-
-    result = (
-        "🏁 ONE PIECE SPY GAME FINISHED\n\n"
-    )
-
-    if len(winners) == 1:
-        voted_id = winners[0]
-        result += (
-            f"🗳️ Most votes: {players[voted_id]['name']}\n\n"
-        )
+    result = "🏁 SPY GAME FINISHED\n\n"
+    if len(leaders) == 1:
+        result += f"Most votes: {game['players'][leaders[0]]['name']}\n\n"
     else:
-        result += "🤝 The voting ended in a tie!\n\n"
+        result += "🤝 Voting ended in a tie!\n\n"
 
     result += (
-        "🕵️ THE ACTUAL SPY WAS:\n"
-        f"{players[spy_id]['name']}\n\n"
-        f"🔐 SECRET CHARACTER:\n{game['word']}\n\n"
+        f"🕵️ Actual Spy: {game['players'][game['spy']]['name']}\n"
+        f"🔐 Secret character: {game['word']}\n\n"
     )
-
-    if len(winners) == 1 and winners[0] == spy_id:
+    if len(leaders) == 1 and leaders[0] == game["spy"]:
         result += "🎉 The players found the Spy!"
     else:
-        result += (
-            "The players did not correctly identify the Spy."
-        )
+        result += "The players did not identify the Spy."
 
-    await context.bot.edit_message_text(
-        chat_id=game["chat_id"],
-        message_id=game["message_id"],
-        text=result
-    )
+    await edit_game(context, game, result)
+    GAMES.pop(game["chat"], None)
 
-    SPY_GAMES.pop(game["chat_id"], None)
-
-
-# ==========================================
-# SPY CALLBACKS
-# ==========================================
-
-async def handle_spy_callback(update, context):
+async def spy_callback(update, context):
     query = update.callback_query
-    message = query.message
     user = query.from_user
-    data = query.data
-
-    if not message:
-        await query.answer(
-            "Game unavailable.",
-            show_alert=True
-        )
-        return
-
-    chat_id = message.chat_id
-    game = SPY_GAMES.get(chat_id)
+    game = GAMES.get(query.message.chat_id) if query.message else None
 
     if not game:
-        await query.answer(
-            "This game has ended.",
-            show_alert=True
-        )
+        await query.answer("Game unavailable.", show_alert=True)
         return
+
+    data = query.data
 
     if data == "spy:join":
         if game["phase"] != "lobby":
-            await query.answer(
-                "The game has already started.",
-                show_alert=True
-            )
+            await query.answer("Game already started.", show_alert=True)
             return
-
         if user.id in game["players"]:
-            await query.answer(
-                "You already joined!",
-                show_alert=True
-            )
+            await query.answer("You already joined.", show_alert=True)
             return
-
         if len(game["players"]) >= 9:
-            await query.answer(
-                "The game is full!",
-                show_alert=True
-            )
+            await query.answer("Game is full.", show_alert=True)
             return
-
         try:
             await context.bot.send_message(
-                chat_id=user.id,
-                text=(
-                    "✅ You joined the One Piece Spy Game!\n\n"
-                    "Wait for the host to start."
-                )
+                user.id,
+                "You joined the One Piece Spy Game. Wait for the host to start."
             )
         except Exception:
             await query.answer(
@@ -1064,148 +576,103 @@ async def handle_spy_callback(update, context):
             )
             return
 
-        game["players"][user.id] = {
-            "name": user.full_name
-        }
-
-        await query.answer("You joined!")
-        await update_spy_lobby(context, game)
+        game["players"][user.id] = {"name": user.full_name}
+        await query.answer("Joined!")
+        await edit_game(context, game, lobby_text(game), lobby_keyboard())
         return
 
     if data == "spy:start":
-        if user.id != game["host_id"]:
-            await query.answer(
-                "Only the host can start.",
-                show_alert=True
-            )
+        if user.id != game["host"]:
+            await query.answer("Only the host can start.", show_alert=True)
             return
-
         if game["phase"] != "lobby":
-            await query.answer(
-                "Already started."
-            )
+            await query.answer("Already started.")
             return
-
         if len(game["players"]) < 3:
-            await query.answer(
-                "At least 3 players are needed.",
-                show_alert=True
-            )
+            await query.answer("At least 3 players are needed.", show_alert=True)
             return
-
-        await query.answer("Starting...")
-        await begin_spy_game(context, game)
+        await query.answer("Starting game...")
+        await begin_game(context, game)
         return
 
     if data == "spy:cancel":
-        if user.id != game["host_id"]:
-            await query.answer(
-                "Only the host can cancel.",
-                show_alert=True
-            )
+        if user.id != game["host"]:
+            await query.answer("Only the host can cancel.", show_alert=True)
             return
-
-        SPY_GAMES.pop(chat_id, None)
-
+        GAMES.pop(game["chat"], None)
         await query.answer("Cancelled.")
-
-        await context.bot.edit_message_text(
-            chat_id=chat_id,
-            message_id=game["message_id"],
-            text="❌ The Spy Game has been cancelled."
-        )
+        await edit_game(context, game, "❌ Spy Game cancelled.")
         return
 
     if data.startswith("spy:vote:"):
         if game["phase"] != "voting":
-            await query.answer(
-                "Voting is not active.",
-                show_alert=True
-            )
+            await query.answer("Voting is not active.", show_alert=True)
             return
-
         if user.id not in game["players"]:
-            await query.answer(
-                "Only joined players can vote.",
-                show_alert=True
-            )
+            await query.answer("Only players can vote.", show_alert=True)
             return
-
         if user.id in game["votes"]:
-            await query.answer(
-                "You have already voted!",
-                show_alert=True
-            )
+            await query.answer("You already voted.", show_alert=True)
             return
 
         try:
-            target_id = int(data.split(":")[2])
-        except (IndexError, ValueError):
-            await query.answer(
-                "Invalid vote.",
-                show_alert=True
-            )
+            target = int(data.split(":")[2])
+        except (ValueError, IndexError):
+            await query.answer("Invalid vote.", show_alert=True)
             return
 
-        if target_id not in game["players"]:
-            await query.answer(
-                "Invalid player.",
-                show_alert=True
-            )
+        if target not in game["players"] or target == user.id:
+            await query.answer("You cannot vote for yourself.", show_alert=True)
             return
 
-        if target_id == user.id:
-            await query.answer(
-                "You cannot vote for yourself!",
-                show_alert=True
-            )
-            return
-
-        game["votes"][user.id] = target_id
-
+        game["votes"][user.id] = target
         await query.answer("Vote recorded!")
 
-        if len(game["votes"]) >= len(game["players"]):
-            await finish_spy_game(context, game)
+        if len(game["votes"]) == len(game["players"]):
+            await finish_game(context, game)
         else:
-            await context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=game["message_id"],
-                text=voting_text(game),
-                reply_markup=voting_keyboard(game["players"])
+            await edit_game(
+                context, game,
+                voting_text(game),
+                voting_keyboard(game)
             )
 
-
 # ==========================================
-# SECRETARY BUTTONS
+# DASHBOARD AND CALLBACKS
 # ==========================================
 
-async def handle_buttons(update, context):
+async def show_dashboard(update, context):
+    if update.effective_user.id != CAPTAIN_ID:
+        await update.effective_message.reply_text("Private captain control panel.")
+        return
+    await update.effective_message.reply_text(
+        dashboard_text(),
+        reply_markup=dashboard_keyboard()
+    )
+
+async def handle_callback(update, context):
     query = update.callback_query
     user = query.from_user
     action = query.data
 
     if action.startswith("spy:"):
-        await handle_spy_callback(update, context)
+        await spy_callback(update, context)
         return
 
     if user.id != CAPTAIN_ID:
-        await query.answer(
-            "This control panel belongs to the captain.",
-            show_alert=True
-        )
+        await query.answer("Captain only.", show_alert=True)
         return
 
     await query.answer()
 
     if action == "offline":
         STATE["online"] = False
-        STATE["offline_since"] = format_time()
+        STATE["offline_since"] = stamp()
         save_state()
 
     elif action == "online":
         STATE["online"] = True
-        STATE["online_since"] = format_time()
+        STATE["online_since"] = stamp()
         save_state()
 
     elif action == "notifications":
@@ -1213,95 +680,59 @@ async def handle_buttons(update, context):
         save_state()
 
     elif action == "history":
-        if not CHAT_HISTORY:
-            await query.message.reply_text(
-                "📨 No temporary chat history available."
-            )
+        if not HISTORY:
+            await query.message.reply_text("No temporary chat history.")
             return
-
-        keyboard = []
-
-        for sender_id, messages in list(CHAT_HISTORY.items())[-20:]:
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"👤 {messages[-1]['name']} ({sender_id})",
-                    callback_data=f"chat:{sender_id}"
-                )
-            ])
-
+        buttons = [
+            [InlineKeyboardButton(
+                f"{items[-1]['name']} ({uid})",
+                callback_data=f"chat:{uid}"
+            )]
+            for uid, items in list(HISTORY.items())[-20:]
+        ]
         await query.message.reply_text(
-            "📨 CHAT HISTORY\n\nSelect a conversation:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            "📨 Select a conversation:",
+            reply_markup=InlineKeyboardMarkup(buttons)
         )
         return
 
     elif action.startswith("chat:"):
         try:
-            sender_id = int(action.split(":")[1])
+            uid = int(action.split(":")[1])
         except ValueError:
             return
-
-        messages = CHAT_HISTORY.get(sender_id, [])
-
-        if not messages:
-            await query.message.reply_text(
-                "This temporary conversation is unavailable."
-            )
+        items = HISTORY.get(uid, [])
+        if not items:
+            await query.message.reply_text("Conversation unavailable.")
             return
-
-        lines = [
-            "📨 CONVERSATION HISTORY",
-            f"Telegram ID: {sender_id}",
-            ""
-        ]
-
-        for item in messages[-15:]:
-            username = (
-                "@" + item["username"]
-                if item["username"]
-                else "No username"
-            )
-
-            lines.append(
-                f"[{item['time']}] {item['name']} "
-                f"({username}): {item['text']}"
-            )
-
-        await query.message.reply_text(
-            "\n".join(lines)
-        )
+        lines = ["📨 CHAT HISTORY", f"Telegram ID: {uid}", ""]
+        for item in items[-15:]:
+            lines.append(f"[{item['time']}] {item['name']}: {item['text']}")
+        await query.message.reply_text("\n".join(lines))
         return
 
     elif action == "reports":
         await query.message.reply_text(
-            "🚩 REPORT MASTER\n\n" +
-            (
-                "\n\n".join(REPORTS[-10:])
-                if REPORTS
-                else "No reports yet."
-            )
+            "🚩 REPORTS\n\n" + ("\n\n".join(REPORTS[-10:]) if REPORTS else "No reports.")
         )
         return
 
     elif action == "about":
         await query.message.reply_text(
-            "🤖 CAPTAIN'S PERSONAL SECRETARY\n\n"
-            "Personal Telegram Business assistant with "
-            "manual availability, automatic replies, "
-            "group mention responses, reports and temporary history."
+            "Captain's Personal Secretary\n\n"
+            "Business auto-replies, notifications, reports, group mentions "
+            "and One Piece Spy Game."
         )
         return
 
     elif action == "how":
         await query.message.reply_text(
-            "⚙️ HOW IT WORKS\n\n"
-            "1. Use the OFFLINE button.\n"
-            "2. Private incoming messages receive an automatic reply.\n"
-            "3. The captain receives private notifications.\n"
-            "4. Group mentions receive an offline response.\n"
-            "5. Repeated replies are limited to once per 10 minutes.\n"
-            "6. Visitors can report through the bot's private chat.\n"
-            "7. Temporary history clears when the program restarts."
+            "1. Set your status to Offline.\n"
+            "2. Business chats receive an automatic reply.\n"
+            "3. Notifications are sent privately to the captain.\n"
+            "4. Visitors can report using the inline button.\n"
+            "5. Use /spygame in a group to create a game.\n"
+            "6. The host uses /vote after discussion."
         )
         return
 
@@ -1310,121 +741,100 @@ async def handle_buttons(update, context):
         reply_markup=dashboard_keyboard()
     )
 
+async def show_id(update, context):
+    await update.effective_message.reply_text(
+        f"Your Telegram ID: {update.effective_user.id}"
+    )
 
 # ==========================================
-# MAIN UPDATE ROUTER
+# MAIN ROUTER
 # ==========================================
 
 async def route_update(update, context):
-    logger.info("UPDATE RECEIVED")
-
     if update.business_connection:
-        await handle_connection(update)
+        await handle_business_connection(update)
         return
 
     if update.callback_query:
-        await handle_buttons(update, context)
+        await handle_callback(update, context)
         return
 
     if update.business_message:
-        await handle_business_message(update, context)
+        await handle_business(update, context)
         return
 
-    if update.message:
-        message = update.message
+    message = update.message
+    if not message:
+        return
 
-        if message.chat.type == "private":
-            if (
-                message.text
-                and message.text.startswith("/start")
-            ):
-                parts = message.text.split(maxsplit=1)
-                payload = (
-                    parts[1].strip()
-                    if len(parts) > 1
-                    else ""
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+
+    if message.chat.type == "private":
+        text = message.text or ""
+
+        if text.startswith("/start"):
+            parts = text.split(maxsplit=1)
+            payload = parts[1].strip() if len(parts) > 1 else ""
+
+            if payload == "report":
+                await start_report(update, context)
+            elif user.id == CAPTAIN_ID:
+                await show_dashboard(update, context)
+            else:
+                await message.reply_text(
+                    "Welcome! This is Captain's Personal Secretary Bot."
                 )
+            return
 
-                if payload == "report":
-                    await start_report(update, context)
-                    return
+        if text.split(maxsplit=1)[0].split("@")[0] == "/id" if text else False:
+            await show_id(update, context)
+            return
 
-                if message.from_user.id == CAPTAIN_ID:
-                    await show_dashboard(update, context)
-                else:
-                    await message.reply_text(
-                        "Welcome! This is Captain's Personal Secretary Bot."
-                    )
-                return
+        if await receive_report(update, context):
+            return
 
-            if message.text:
-                command = (
-                    message.text.split()[0]
-                    .split("@")[0]
-                    .lower()
+        # Ordinary private messages sent directly to the bot.
+        if user.id != CAPTAIN_ID:
+            if STATE["online"]:
+                await message.reply_text("The captain is currently online.")
+            else:
+                await message.reply_text(
+                    "Hello! My captain is currently offline.\n\n"
+                    "You can leave a report below.",
+                    reply_markup=await visitor_keyboard(context)
                 )
+        return
 
-                if command == "/id":
-                    await show_id(update, context)
-                    return
+    if message.chat.type in ("group", "supergroup"):
+        text = message.text or ""
+        command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
 
-            if await receive_report(update, context):
-                return
+        if command == "/spygame":
+            await create_lobby(update, context)
+            return
 
-        elif message.chat.type in ("group", "supergroup"):
-            logger.info(
-                "GROUP MESSAGE: %s",
-                message.text
-            )
+        if command == "/vote":
+            await start_vote(update, context)
+            return
 
-            if message.text:
-                command = (
-                    message.text.split()[0]
-                    .split("@")[0]
-                    .lower()
-                )
-
-                if command == "/spygame":
-                    await start_spy_lobby(update, context)
-                    return
-
-                if command == "/vote":
-                    await start_voting(update, context)
-                    return
-
-            await handle_group_message(update, context)
-
-
-# ==========================================
-# START BOT
-# ==========================================
+        await handle_group_message(update, context)
 
 def main():
     if not TOKEN:
-        raise ValueError(
-            "BOT_TOKEN secret is missing."
-        )
-
+        raise ValueError("BOT_TOKEN secret is missing.")
     if not CAPTAIN_ID:
-        raise ValueError(
-            "CAPTAIN_ID secret is missing."
-        )
+        raise ValueError("CAPTAIN_ID secret is missing.")
 
     app = Application.builder().token(TOKEN).build()
+    app.add_handler(TypeHandler(Update, route_update))
 
-    app.add_handler(
-        TypeHandler(Update, route_update)
-    )
-
-    logger.info(
-        "Captain's Personal Secretary started."
-    )
-
+    log.info("Captain's Personal Secretary started.")
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=False
     )
-
 
 if __name__ == "__main__":
     main()
