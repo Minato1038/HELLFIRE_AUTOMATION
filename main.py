@@ -78,10 +78,7 @@ LAST_REPLY = {}
 PENDING_REPORTS = {}
 REPORTS = []
 
-# Saved Business conversations.
 BUSINESS_CHATS = load_json(CONTACTS_FILE, {})
-
-# Captain's current interaction.
 PENDING_BROADCAST = {}
 
 
@@ -106,6 +103,7 @@ def add_history(user, chat_id, content, when):
         "text": content,
         "time": when
     })
+
     HISTORY[user.id] = HISTORY[user.id][-100:]
 
 
@@ -140,8 +138,14 @@ async def visitor_keyboard(context):
 def dashboard_keyboard():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🌙 Offline", callback_data="offline"),
-            InlineKeyboardButton("🟢 Online", callback_data="online")
+            InlineKeyboardButton(
+                "🌙 Offline",
+                callback_data="offline"
+            ),
+            InlineKeyboardButton(
+                "🟢 Online",
+                callback_data="online"
+            )
         ],
         [
             InlineKeyboardButton(
@@ -151,7 +155,7 @@ def dashboard_keyboard():
         ],
         [
             InlineKeyboardButton(
-                "📢 Broadcast",
+                "📢 Business Messages",
                 callback_data="broadcast"
             )
         ],
@@ -188,8 +192,8 @@ def dashboard_text():
         f"Notifications: {'ON 🔔' if STATE['notifications'] else 'OFF 🔕'}\n"
         f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
         f"Online since: {STATE['online_since'] or 'Not set'}\n"
-        f"Chats stored: {len(HISTORY)}\n"
-        f"Known Business conversations: {len(BUSINESS_CHATS)}\n\n"
+        f"Chats stored this run: {len(HISTORY)}\n"
+        f"Saved Business conversations: {len(BUSINESS_CHATS)}\n\n"
         "Choose an option below."
     )
 
@@ -226,14 +230,15 @@ async def handle_business_connection(update):
     STATE["business_connection_id"] = connection_id
     save_state()
 
-    # Refresh the connection ID on saved contacts.
+    # Refresh saved contacts when the connection changes.
     for contact in BUSINESS_CHATS.values():
-        contact["business_connection_id"] = connection_id
+        if connection_id:
+            contact["business_connection_id"] = connection_id
 
     save_contacts()
 
     log.info(
-        "Business connection updated: enabled=%s",
+        "Business connection update: enabled=%s",
         connection.is_enabled
     )
 
@@ -252,10 +257,10 @@ async def handle_business(update, context):
     connection_id = message.business_connection_id
 
     if not connection_id:
-        log.warning("Business message arrived without connection ID.")
+        log.warning("Business message has no connection ID.")
         return
 
-    # Save the chat and its connection ID together.
+    # Save the contact and its actual connection ID.
     BUSINESS_CHATS[str(user.id)] = {
         "user_id": user.id,
         "chat_id": message.chat_id,
@@ -263,20 +268,26 @@ async def handle_business(update, context):
         "username": user.username,
         "business_connection_id": connection_id
     }
+
     save_contacts()
 
-    # Remember the active connection.
     STATE["business_connection_id"] = connection_id
     save_state()
 
     received = stamp(message.date.astimezone(TZ))
+
     content = (
         message.text
         or message.caption
         or "[Media or other message]"
     )
 
-    add_history(user, message.chat_id, content, received)
+    add_history(
+        user,
+        message.chat_id,
+        content,
+        received
+    )
 
     await notify(
         context,
@@ -357,11 +368,11 @@ async def show_broadcast_panel(message):
     await message.reply_text(
         "📢 BUSINESS MESSAGE PANEL\n\n"
         "➕ Add User — find a saved Business conversation.\n"
-        "👥 View Added Users — view available conversations.\n\n"
+        "👥 View Added Users — view saved conversations.\n\n"
         "Messages are sent through your connected personal "
         "Telegram Business account, not from the bot.\n\n"
-        "Telegram must make the recipient's conversation "
-        "available to your Business connection.",
+        "Telegram must make the conversation available "
+        "to your Business connection.",
         reply_markup=broadcast_keyboard()
     )
 
@@ -405,9 +416,9 @@ def find_business_contact(raw):
 async def show_business_users(message):
     if not BUSINESS_CHATS:
         await message.reply_text(
-            "👥 No known Business conversations yet.\n\n"
-            "A conversation is saved after a person messages "
-            "your connected personal Business account."
+            "👥 No saved Business conversations yet.\n\n"
+            "A conversation is saved after a person sends "
+            "a message to your connected personal account."
         )
         return
 
@@ -463,8 +474,8 @@ async def select_broadcast_user(message, contact):
         "• Voice message\n"
         "• Sticker\n"
         "• Document\n\n"
-        "The message will be sent once through your "
-        "connected Business account.\n\n"
+        "It will be sent once through your connected "
+        "Business account.\n\n"
         "Send /cancel to stop."
     )
 
@@ -488,16 +499,23 @@ async def handle_broadcast_input(update, context):
 
     if command == "/cancel":
         PENDING_BROADCAST.pop(CAPTAIN_ID, None)
-        await message.reply_text("❌ Message setup cancelled.")
+
+        await message.reply_text(
+            "❌ Message setup cancelled."
+        )
         return True
+
+    # --------------------------------------
+    # Recipient entry
+    # --------------------------------------
 
     if session["stage"] == "target":
         contact = find_business_contact(message.text or "")
 
         if not contact:
             await message.reply_text(
-                "⚠️ This username or ID was not found in "
-                "your saved Business conversations.\n\n"
+                "⚠️ This username or ID was not found "
+                "in saved Business conversations.\n\n"
                 "Telegram does not let the bot open a new "
                 "private conversation using only a username "
                 "or ID.\n\n"
@@ -508,12 +526,17 @@ async def handle_broadcast_input(update, context):
         await select_broadcast_user(message, contact)
         return True
 
+    # --------------------------------------
+    # Message delivery
+    # --------------------------------------
+
     if session["stage"] == "content":
         target_id = session.get("target")
         contact = BUSINESS_CHATS.get(str(target_id))
 
         if not contact:
             PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+
             await message.reply_text(
                 "⚠️ Recipient is no longer saved. "
                 "Please select the user again."
@@ -524,11 +547,11 @@ async def handle_broadcast_input(update, context):
 
         if not connection_id:
             PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+
             await message.reply_text(
                 "⚠️ No Business connection ID is saved "
                 "for this recipient.\n\n"
-                "Ask the person to send a new message "
-                "to your connected Business account, "
+                "Wait for a new Business message from them, "
                 "then select them again."
             )
             return True
@@ -542,19 +565,24 @@ async def handle_broadcast_input(update, context):
             )
 
             await message.reply_text(
-                "✅ Message sent through your connected "
-                "personal Business account.\n\n"
+                "✅ Telegram accepted the message.\n\n"
+                "Sent through your connected Business account.\n"
                 f"Recipient: {contact.get('name', 'Unknown')}\n"
-                f"Telegram ID: {contact['user_id']}"
+                f"ID: {contact['user_id']}"
             )
 
-        except Exception:
+        except Exception as e:
             log.exception("Business message delivery failed")
 
+            error_type = type(e).__name__
+            error_text = str(e) or "No additional error details."
+
             await message.reply_text(
-                "⚠️ Telegram could not deliver this message.\n\n"
-                "Check the GitHub Actions log for the exact "
-                "Telegram API error."
+                "⚠️ BUSINESS DELIVERY ERROR\n\n"
+                f"Error type: {error_type}\n\n"
+                f"Telegram response:\n{error_text[:1800]}\n\n"
+                "This is the actual error returned by the "
+                "Python library or Telegram API."
             )
 
         PENDING_BROADCAST.pop(CAPTAIN_ID, None)
@@ -598,7 +626,10 @@ async def receive_report(update, context):
 
     if command == "/cancel":
         PENDING_REPORTS.pop(user.id, None)
-        await message.reply_text("❌ Report cancelled.")
+
+        await message.reply_text(
+            "❌ Report cancelled."
+        )
         return True
 
     if (
@@ -661,7 +692,10 @@ async def handle_callback(update, context):
     action = query.data
 
     if user.id != CAPTAIN_ID:
-        await query.answer("Captain only.", show_alert=True)
+        await query.answer(
+            "Captain only.",
+            show_alert=True
+        )
         return
 
     await query.answer()
@@ -694,7 +728,10 @@ async def handle_callback(update, context):
 
     elif action == "cancel_broadcast":
         PENDING_BROADCAST.pop(CAPTAIN_ID, None)
-        await query.message.reply_text("❌ Message setup cancelled.")
+
+        await query.message.reply_text(
+            "❌ Message setup cancelled."
+        )
         return
 
     elif action.startswith("select_user:"):
@@ -707,7 +744,10 @@ async def handle_callback(update, context):
             )
             return
 
-        await select_broadcast_user(query.message, contact)
+        await select_broadcast_user(
+            query.message,
+            contact
+        )
         return
 
     elif action == "automation":
@@ -767,7 +807,9 @@ async def handle_callback(update, context):
                 f"[{item['time']}] {item['name']}: {item['text']}"
             )
 
-        await query.message.reply_text("\n".join(lines))
+        await query.message.reply_text(
+            "\n".join(lines)
+        )
         return
 
     elif action == "reports":
@@ -838,7 +880,7 @@ async def route_update(update, context):
     if not message:
         return
 
-    user = message.from_user
+    user = update.effective_user
 
     if user and user.is_bot:
         return
@@ -916,10 +958,14 @@ async def route_update(update, context):
 def main():
 
     if not TOKEN:
-        raise ValueError("BOT_TOKEN secret is missing.")
+        raise ValueError(
+            "BOT_TOKEN secret is missing."
+        )
 
     if not CAPTAIN_ID:
-        raise ValueError("CAPTAIN_ID secret is missing.")
+        raise ValueError(
+            "CAPTAIN_ID secret is missing."
+        )
 
     app = Application.builder().token(TOKEN).build()
 
