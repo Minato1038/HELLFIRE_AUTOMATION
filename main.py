@@ -25,6 +25,7 @@ COOLDOWN = 600
 REPORT_TIMEOUT = 900
 
 STATE_FILE = "secretary_state.json"
+CONTACTS_FILE = "business_contacts.json"
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -45,44 +46,50 @@ def stamp(value=None):
 # STATE
 # ==========================================
 
-def load_state():
-    default = {
-        "online": False,
-        "offline_since": None,
-        "online_since": None,
-        "notifications": True,
-        "business_connection_id": None
-    }
-
+def load_json(filename, default):
     try:
-        with open(STATE_FILE, "r") as f:
-            default.update(json.load(f))
+        with open(filename, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, type(default)) else default
     except (OSError, ValueError):
-        pass
-
-    return default
+        return default
 
 
-STATE = load_state()
+def save_json(filename, data):
+    try:
+        with open(filename, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError:
+        log.exception("Could not save %s", filename)
+
+
+STATE = load_json(STATE_FILE, {
+    "online": False,
+    "offline_since": None,
+    "online_since": None,
+    "notifications": True,
+    "business_connection_id": None
+})
 
 HISTORY = defaultdict(list)
 LAST_REPLY = {}
 PENDING_REPORTS = {}
 REPORTS = []
 
-# Business chat IDs are learned from incoming Business messages.
-BUSINESS_CHATS = {}
+# Persistent known Business conversations.
+# Key = Telegram user ID as a string.
+BUSINESS_CHATS = load_json(CONTACTS_FILE, {})
 
-# Captain's broadcast setup state.
+# Captain's current Add User / send-message session.
 PENDING_BROADCAST = {}
 
 
 def save_state():
-    try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(STATE, f)
-    except OSError:
-        log.exception("Could not save state")
+    save_json(STATE_FILE, STATE)
+
+
+def save_contacts():
+    save_json(CONTACTS_FILE, BUSINESS_CHATS)
 
 
 # ==========================================
@@ -132,26 +139,14 @@ async def visitor_keyboard(context):
 def dashboard_keyboard():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(
-                "🌙 Offline",
-                callback_data="offline"
-            ),
-            InlineKeyboardButton(
-                "🟢 Online",
-                callback_data="online"
-            )
+            InlineKeyboardButton("🌙 Offline", callback_data="offline"),
+            InlineKeyboardButton("🟢 Online", callback_data="online")
         ],
         [
-            InlineKeyboardButton(
-                "⚙️ Automation",
-                callback_data="automation"
-            )
+            InlineKeyboardButton("⚙️ Automation", callback_data="automation")
         ],
         [
-            InlineKeyboardButton(
-                "📢 Broadcast",
-                callback_data="broadcast"
-            )
+            InlineKeyboardButton("📢 Broadcast", callback_data="broadcast")
         ],
         [
             InlineKeyboardButton(
@@ -161,26 +156,14 @@ def dashboard_keyboard():
             )
         ],
         [
-            InlineKeyboardButton(
-                "📨 Chat History",
-                callback_data="history"
-            )
+            InlineKeyboardButton("📨 Chat History", callback_data="history")
         ],
         [
-            InlineKeyboardButton(
-                "🚩 Reports",
-                callback_data="reports"
-            )
+            InlineKeyboardButton("🚩 Reports", callback_data="reports")
         ],
         [
-            InlineKeyboardButton(
-                "ℹ️ About",
-                callback_data="about"
-            ),
-            InlineKeyboardButton(
-                "⚙️ How it works",
-                callback_data="how"
-            )
+            InlineKeyboardButton("ℹ️ About", callback_data="about"),
+            InlineKeyboardButton("⚙️ How it works", callback_data="how")
         ]
     ])
 
@@ -192,7 +175,8 @@ def dashboard_text():
         f"Notifications: {'ON 🔔' if STATE['notifications'] else 'OFF 🔕'}\n"
         f"Offline since: {STATE['offline_since'] or 'Not set'}\n"
         f"Online since: {STATE['online_since'] or 'Not set'}\n"
-        f"Chats stored: {len(HISTORY)}\n\n"
+        f"Chats stored: {len(HISTORY)}\n"
+        f"Known Business conversations: {len(BUSINESS_CHATS)}\n\n"
         "Choose an option below."
     )
 
@@ -249,7 +233,14 @@ async def handle_business(update, context):
     if not connection_id:
         return
 
-    BUSINESS_CHATS[user.id] = message.chat_id
+    # Save the conversation so the captain can select it later.
+    BUSINESS_CHATS[str(user.id)] = {
+        "user_id": user.id,
+        "chat_id": message.chat_id,
+        "name": user.full_name,
+        "username": user.username
+    }
+    save_contacts()
 
     received = stamp(message.date.astimezone(TZ))
     content = (
@@ -307,18 +298,147 @@ async def handle_business(update, context):
 
 
 # ==========================================
-# BROADCAST
+# BROADCAST PANEL
 # ==========================================
 
-async def begin_broadcast(message):
+def broadcast_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "➕ Add User",
+                callback_data="add_user"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "👥 View Added Users",
+                callback_data="view_users"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "❌ Cancel",
+                callback_data="cancel_broadcast"
+            )
+        ]
+    ])
+
+
+async def show_broadcast_panel(message):
+    PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+
+    await message.reply_text(
+        "📢 BUSINESS MESSAGE PANEL\n\n"
+        "➕ Add User: select a known Business conversation.\n"
+        "👥 View Added Users: see available conversations.\n\n"
+        "Messages are sent through your connected personal "
+        "Business account, not from the bot.\n\n"
+        "Only conversations already known to the connection "
+        "can be selected.",
+        reply_markup=broadcast_keyboard()
+    )
+
+
+def find_business_contact(raw):
+    raw = raw.strip()
+
+    if raw.startswith("@"):
+        username = raw[1:].casefold()
+
+        for contact in BUSINESS_CHATS.values():
+            saved = contact.get("username")
+
+            if saved and saved.casefold() == username:
+                return contact
+
+        return None
+
+    if raw.isdigit():
+        return BUSINESS_CHATS.get(str(int(raw)))
+
+    return None
+
+
+async def begin_add_user(message):
     PENDING_BROADCAST[CAPTAIN_ID] = {
         "stage": "target"
     }
 
     await message.reply_text(
-        "📢 BROADCAST\n\n"
-        "Enter the numeric Telegram ID of a person "
-        "who has an existing conversation with your connected account.\n\n"
+        "➕ ADD USER\n\n"
+        "Enter the Telegram ID or @username of a person "
+        "whose conversation is already known to your "
+        "connected Business account.\n\n"
+        "The account must have an existing available chat.\n\n"
+        "Send /cancel to stop."
+    )
+
+
+async def show_business_users(message):
+    if not BUSINESS_CHATS:
+        await message.reply_text(
+            "👥 No known Business conversations yet.\n\n"
+            "A conversation is saved after that person "
+            "messages your connected Business account."
+        )
+        return
+
+    buttons = []
+
+    for key, contact in list(BUSINESS_CHATS.items())[-40:]:
+        name = contact.get("name") or "Unknown user"
+        username = contact.get("username")
+        label = name[:30]
+
+        if username:
+            label += f" (@{username})"
+
+        buttons.append([
+            InlineKeyboardButton(
+                label[:60],
+                callback_data=f"select_user:{key}"
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "⬅️ Back",
+            callback_data="broadcast"
+        )
+    ])
+
+    await message.reply_text(
+        "👥 KNOWN BUSINESS CONVERSATIONS\n\n"
+        "Select a person to prepare a message:",
+        reply_markup=InlineKeyboardMarkup(buttons)
+    )
+
+
+async def select_broadcast_user(message, contact):
+    PENDING_BROADCAST[CAPTAIN_ID] = {
+        "stage": "content",
+        "target": str(contact["user_id"])
+    }
+
+    name = contact.get("name", "Unknown user")
+    username = contact.get("username")
+
+    await message.reply_text(
+        "📨 RECIPIENT SELECTED\n\n"
+        f"Name: {name}\n"
+        f"Username: @{username or 'Unavailable'}\n"
+        f"Telegram ID: {contact['user_id']}\n\n"
+        "Now send the content you want to deliver.\n\n"
+        "Supported types include:\n"
+        "• Text\n"
+        "• Photo\n"
+        "• Video\n"
+        "• Audio\n"
+        "• Voice message\n"
+        "• Sticker\n"
+        "• Document\n\n"
+        "The content will be sent once through your "
+        "connected Business account.\n\n"
         "Send /cancel to stop."
     )
 
@@ -335,75 +455,69 @@ async def handle_broadcast_input(update, context):
     if not session:
         return False
 
-    command = (message.text or "").split(maxsplit=1)[0].lower() \
+    command = (
+        (message.text or "").split(maxsplit=1)[0].lower()
         if message.text else ""
+    )
 
     if command == "/cancel":
         PENDING_BROADCAST.pop(CAPTAIN_ID, None)
-        await message.reply_text("❌ Broadcast cancelled.")
+        await message.reply_text("❌ Message setup cancelled.")
         return True
 
     if session["stage"] == "target":
-        raw_id = (message.text or "").strip()
+        contact = find_business_contact(message.text or "")
 
-        if not raw_id.isdigit():
+        if not contact:
             await message.reply_text(
-                "Please enter a numeric Telegram ID.\n"
-                "Usernames cannot reliably identify a Business chat."
+                "⚠️ This person is not in the saved Business "
+                "conversations.\n\n"
+                "Only a conversation already known to your "
+                "connected account can be selected.\n\n"
+                "Try a saved Telegram ID or @username."
             )
             return True
 
-        target_id = int(raw_id)
-
-        if target_id not in BUSINESS_CHATS:
-            await message.reply_text(
-                "⚠️ This ID is not in the connected account's "
-                "known Business conversations.\n\n"
-                "Only existing conversations can be selected."
-            )
-            return True
-
-        session["target"] = target_id
-        session["stage"] = "content"
-
-        await message.reply_text(
-            f"Recipient ID: {target_id}\n\n"
-            "Now send the message, photo, sticker, audio, "
-            "video or document you want to deliver.\n\n"
-            "It will be sent once. Send /cancel to cancel."
-        )
+        await select_broadcast_user(message, contact)
         return True
 
     if session["stage"] == "content":
-        target_id = session["target"]
-        target_chat_id = BUSINESS_CHATS.get(target_id)
+        target_id = session.get("target")
+        contact = BUSINESS_CHATS.get(str(target_id))
         connection_id = STATE.get("business_connection_id")
 
-        if not target_chat_id or not connection_id:
+        if not contact or not connection_id:
             PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+
             await message.reply_text(
-                "⚠️ Business connection or recipient is unavailable."
+                "⚠️ The Business connection or recipient "
+                "is unavailable. Please check the connection."
             )
             return True
 
         try:
             await context.bot.copy_message(
-                chat_id=target_chat_id,
+                chat_id=contact["chat_id"],
                 from_chat_id=message.chat_id,
                 message_id=message.message_id,
                 business_connection_id=connection_id
             )
 
             await message.reply_text(
-                "✅ Message sent successfully."
+                "✅ Message sent through your connected "
+                "Business account.\n\n"
+                f"Recipient: {contact.get('name', 'Unknown')}\n"
+                f"Telegram ID: {contact['user_id']}"
             )
 
         except Exception:
             log.exception("Business message delivery failed")
 
             await message.reply_text(
-                "⚠️ Message could not be sent. "
-                "Check the Business connection and recipient chat."
+                "⚠️ Message could not be sent.\n\n"
+                "Check that the Business connection is enabled, "
+                "has permission to reply, and that the recipient "
+                "conversation is still available."
             )
 
         PENDING_BROADCAST.pop(CAPTAIN_ID, None)
@@ -530,7 +644,34 @@ async def handle_callback(update, context):
         save_state()
 
     elif action == "broadcast":
-        await begin_broadcast(query.message)
+        PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+        await show_broadcast_panel(query.message)
+        return
+
+    elif action == "add_user":
+        await begin_add_user(query.message)
+        return
+
+    elif action == "view_users":
+        await show_business_users(query.message)
+        return
+
+    elif action == "cancel_broadcast":
+        PENDING_BROADCAST.pop(CAPTAIN_ID, None)
+        await query.message.reply_text("❌ Message setup cancelled.")
+        return
+
+    elif action.startswith("select_user:"):
+        key = action.split(":", 1)[1]
+        contact = BUSINESS_CHATS.get(key)
+
+        if not contact:
+            await query.message.reply_text(
+                "⚠️ This saved conversation is unavailable."
+            )
+            return
+
+        await select_broadcast_user(query.message, contact)
         return
 
     elif action == "automation":
@@ -617,8 +758,9 @@ async def handle_callback(update, context):
             "2. Business chats receive an automatic reply.\n"
             "3. Notifications are sent privately to the captain.\n"
             "4. Anyone can submit a private report.\n"
-            "5. The captain can send a single message "
-            "to an existing Business conversation."
+            "5. The captain can select a known Business "
+            "conversation and send one message through "
+            "the connected personal account."
         )
         return
 
@@ -666,10 +808,6 @@ async def route_update(update, context):
     if user and user.is_bot:
         return
 
-    # ======================================
-    # PRIVATE BOT CHAT
-    # ======================================
-
     if message.chat.type == "private":
 
         command = (
@@ -714,7 +852,7 @@ async def route_update(update, context):
                 return
 
             if command == "/broadcast":
-                await begin_broadcast(message)
+                await show_broadcast_panel(message)
                 return
 
             if await handle_broadcast_input(update, context):
@@ -722,7 +860,6 @@ async def route_update(update, context):
 
             return
 
-        # Non-captain private messages
         if user and user.id != CAPTAIN_ID:
             if STATE["online"]:
                 await message.reply_text(
